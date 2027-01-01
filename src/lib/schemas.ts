@@ -208,8 +208,8 @@ export const bookOrderResponseSchema = Schema.object({
 export const QuestTurnZod = z.object({
   replyText: z.string(),
   speakerName: z.string(),
-  mood: z.enum(["calm", "warm", "playful", "excited", "gentle"]),
-  triggerSfxTag: sfxEnum,
+  mood: z.enum(["calm", "warm", "playful", "excited", "gentle"]).catch("warm"),
+  triggerSfxTag: sfxEnum.catch("none"),
   highlightHotspotId: z.string(),
   jumpToPageIndex: z.number().int(),
   followUpChoices: z.array(z.string()),

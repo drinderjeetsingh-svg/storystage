@@ -945,6 +945,13 @@ export function useVoiceQuest({
       await recorder.start({
         maxDurationMs: DEFAULT_MAX_RECORDING_MS,
         onAutoStop: () => autoStopHandlerRef.current?.(),
+        onError: (err) => {
+          if (runId !== runIdRef.current) return;
+          clearRecordingInterval();
+          setRecordingElapsedMs(0);
+          setSessionError(err.message);
+          setStatusSynced("error");
+        },
       });
       if (runId !== runIdRef.current) return;
       clearRecordingInterval();

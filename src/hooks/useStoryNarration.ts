@@ -15,6 +15,9 @@ import { isKokoroLoaded, preloadKokoro } from "../lib/kokoroTts";
 import {
   getVoiceEnginePreference,
   setVoiceEnginePreference,
+  isGeminiTtsCoolingDown,
+  recordGeminiTtsFailure,
+  recordGeminiTtsSuccess,
   synthesizeSegmentAudio,
   TtsSynthesisError,
   type StorySegment,
@@ -50,7 +53,6 @@ export interface UseStoryNarrationResult extends NarrationState {
   dismissStatusNote: () => void;
 }
 
-const GEMINI_COOLDOWN_MS = 60_000;
 const AUTO_TURN_DELAY_MS = 650;
 const WORDLESS_PAGE_DELAY_MS = 1500;
 
@@ -212,9 +214,6 @@ export function useStoryNarration({
   const usingBrowserFallbackRef = useRef(false);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
   const speechTimerRef = useRef<number | null>(null);
-
-  const geminiFailuresRef = useRef(0);
-  const geminiCooldownUntilRef = useRef(0);
 
   useEffect(() => {
     statusRef.current = status;
@@ -410,7 +409,7 @@ export function useStoryNarration({
       if (isMuted() || signal.aborted) return;
 
       const engine = voiceEngineRef.current;
-      if (engine === "gemini" && Date.now() < geminiCooldownUntilRef.current) {
+      if (engine === "gemini" && isGeminiTtsCoolingDown()) {
         return;
       }
       if (engine === "kokoro" && !isKokoroLoaded()) {
@@ -709,7 +708,9 @@ export function useStoryNarration({
       void (async () => {
         const activeEngine = voiceEngineRef.current;
         const coolingDown =
-          activeEngine === "gemini" && Date.now() < geminiCooldownUntilRef.current;
+          activeEngine === "gemini" && isGeminiTtsCoolingDown();
+        // Errors after synthesis (decode, playback) say nothing about Gemini.
+        let synthesized = false;
         try {
           const result = await synthesizeSegmentAudio({
             bookId: bookIdRef.current,
@@ -725,17 +726,14 @@ export function useStoryNarration({
             },
           });
 
+          synthesized = true;
+
           if (runId !== runIdRef.current || controller.signal.aborted || isMuted()) {
             return;
           }
 
           // A failure covered by Soft Local still counts towards the cooldown.
-          if (result.geminiError) {
-            geminiFailuresRef.current += 1;
-            if (geminiFailuresRef.current >= 2) {
-              geminiCooldownUntilRef.current = Date.now() + GEMINI_COOLDOWN_MS;
-            }
-          }
+          if (result.geminiError) recordGeminiTtsFailure();
 
           if (result.source === "kokoro" || result.geminiError) {
             setLocalVoiceProgress(null);
@@ -745,8 +743,7 @@ export function useStoryNarration({
                 : null
             );
           } else if (result.source === "gemini") {
-            geminiFailuresRef.current = 0;
-            geminiCooldownUntilRef.current = 0;
+            recordGeminiTtsSuccess();
             setStatusNote(null);
           } else if (!coolingDown) {
             setStatusNote(null);
@@ -804,11 +801,8 @@ export function useStoryNarration({
 
           if (activeEngine === "kokoro") {
             setLocalVoiceProgress(null);
-          } else if (!coolingDown) {
-            geminiFailuresRef.current += 1;
-            if (geminiFailuresRef.current >= 2) {
-              geminiCooldownUntilRef.current = Date.now() + GEMINI_COOLDOWN_MS;
-            }
+          } else if (!coolingDown && !synthesized) {
+            recordGeminiTtsFailure();
           }
 
           speakWithBrowserFallback({
@@ -888,8 +882,21 @@ export function useStoryNarration({
       const cachedBuffer = activeBufferRef.current;
 
       const ctxPromise = getUnlockedAudioContext();
-      void ctxPromise.then((ctx) => {
-        if (!ctx || runId !== runIdRef.current || controller.signal.aborted || isMuted()) {
+      void ctxPromise.then(async (ctx) => {
+        const isStale = () =>
+          runId !== runIdRef.current || controller.signal.aborted || isMuted();
+        if (isStale()) return;
+        // A stopped context never fires onended, so don't resume on one.
+        const running = ctx !== null && (await resumeAudioContext(ctx));
+        if (isStale()) return;
+        if (!ctx || !running) {
+          speakWithBrowserFallback({
+            runId,
+            pageIndex,
+            segments,
+            segmentIndex: resumeSegmentIdx,
+            note: "Using browser voice (audio was interrupted).",
+          });
           return;
         }
         playBufferFromOffset({
@@ -913,7 +920,13 @@ export function useStoryNarration({
         ? activeSegmentIndexRef.current
         : 0;
     startSegment(pageIndex, startIdx);
-  }, [pauseInternal, playBufferFromOffset, scheduleEndOfPage, startSegment]);
+  }, [
+    pauseInternal,
+    playBufferFromOffset,
+    scheduleEndOfPage,
+    speakWithBrowserFallback,
+    startSegment,
+  ]);
 
   const playFromSegment = useCallback(
     (segmentIndex: number) => {
@@ -960,6 +973,8 @@ export function useStoryNarration({
               })
               .catch(() => {
                 setLocalVoiceProgress(null);
+                // The reader may have switched back to Gemini meanwhile.
+                if (voiceEngineRef.current !== "kokoro") return;
                 setStatusNote(
                   "Soft Local voice could not download right now. Browser voice will be used as backup."
                 );

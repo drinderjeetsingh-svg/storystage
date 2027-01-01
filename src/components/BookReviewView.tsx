@@ -183,8 +183,7 @@ export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewPr
     }
 
     try {
-      const orderedIds = pages.map((p) => p.id);
-      await updateManualBookOrder(book.id, orderedIds, trimmed);
+      await updateManualBookOrder(book.id, null, trimmed);
       setBook((prev) =>
         prev ? { ...prev, title: trimmed, updatedAt: Date.now() } : prev
       );

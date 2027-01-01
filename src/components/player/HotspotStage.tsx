@@ -102,6 +102,20 @@ export function HotspotStage({
   }
 
   const hotspots = page.analysis?.hotspots ?? [];
+  const spotlight = hotspots.find(
+    (h) => h.id === highlightedHotspotId && h.id !== activeAnim?.hotspotId
+  );
+
+  // Positioned against the page, not the hotspot, so edges cannot clip it.
+  function getSpotlightLabelStyle(hotspot: HotspotItem): React.CSSProperties {
+    const [ymin, xmin, , xmax] = hotspot.box2d;
+    // Half of the label's max width, so its centre never gets closer to a side.
+    const half = "min(5.75rem, 47%)";
+    return {
+      left: `clamp(${half}, ${(xmin + xmax) / 20}%, calc(100% - ${half}))`,
+      top: `max(0.5rem, calc(${ymin / 10}% - 1.75rem))`,
+    };
+  }
 
   return (
     <div className="relative flex max-w-full items-center justify-center">
@@ -162,25 +176,25 @@ export function HotspotStage({
                   />
                 )}
               </span>
-
-              {isHighlighted && !isAnimating && (
-                <span
-                  role="status"
-                  aria-live="polite"
-                  className={`story-bubble-pop pointer-events-none absolute left-1/2 z-20 inline-flex max-w-[11rem] items-center gap-1 rounded-full border border-amber-300 bg-[#FFFDF9]/95 px-2.5 py-0.5 text-[11px] font-extrabold whitespace-nowrap text-amber-900 shadow-md ${
-                    ymin >= 140 ? "-top-7" : "top-2"
-                  }`}
-                >
-                  <Sparkles
-                    className="h-3 w-3 shrink-0 text-amber-500"
-                    aria-hidden="true"
-                  />
-                  <span className="truncate">{hotspot.label}</span>
-                </span>
-              )}
             </button>
           );
         })}
+
+        {spotlight && (
+          <span
+            key={spotlight.id}
+            role="status"
+            aria-live="polite"
+            style={getSpotlightLabelStyle(spotlight)}
+            className="story-bubble-pop pointer-events-none absolute z-20 inline-flex w-max max-w-[min(11rem,92%)] items-center gap-1 rounded-full border border-amber-300 bg-[#FFFDF9]/95 px-2.5 py-0.5 text-[11px] font-extrabold whitespace-nowrap text-amber-900 shadow-md"
+          >
+            <Sparkles
+              className="h-3 w-3 shrink-0 text-amber-500"
+              aria-hidden="true"
+            />
+            <span className="truncate">{spotlight.label}</span>
+          </span>
+        )}
 
         {/* Floating Reaction Bubble (clamped inside page bounds) */}
         {activeBubble && (

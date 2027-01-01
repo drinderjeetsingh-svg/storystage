@@ -18,6 +18,7 @@ import {
   type BookRecord,
   type PageRecord,
 } from "../lib/db";
+import { cancelRetriesForBook } from "../lib/bookPipeline";
 import {
   DEMO_BOOK_ID,
   ensureDemoBookHydrated,
@@ -113,6 +114,7 @@ export function BookshelfView({
   async function handleConfirmDelete(bookId: string) {
     setDeletingId(bookId);
     try {
+      cancelRetriesForBook(bookId);
       await deleteBookCascade(bookId);
       if (bookId === DEMO_BOOK_ID) {
         setDemoBookDismissed(true);

@@ -106,9 +106,13 @@ export function ImportModalOrPanel({
       });
 
       if (result.bookId && !unmountedRef.current) {
-        // Leaving now would unmount the importer before warnings can be read.
-        if (warningCount > 0) setSavedBookId(result.bookId);
-        else onImportComplete(result.bookId);
+        // Leaving now would unmount the importer before warnings, or the
+        // result of a cancel, can be read.
+        if (warningCount > 0 || controller.signal.aborted) {
+          setSavedBookId(result.bookId);
+        } else {
+          onImportComplete(result.bookId);
+        }
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Could not import this book.";

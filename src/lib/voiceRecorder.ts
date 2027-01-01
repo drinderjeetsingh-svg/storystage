@@ -27,6 +27,8 @@ export interface VoiceRecordingResult {
 export interface VoiceRecorderStartOptions {
   maxDurationMs?: number;
   onAutoStop?: () => void;
+  /** The mic was lost mid-recording, with no stop() waiting to report it. */
+  onError?: (error: VoiceRecorderError) => void;
 }
 
 export const DEFAULT_MAX_RECORDING_MS = 12_000;
@@ -214,20 +216,28 @@ export class VoiceRecorderController {
       }
     };
 
-    recorder.onerror = () => {
-      if (mySession !== this.sessionId) return;
+    // An error, a recorder that stops by itself or a lost track all end the take.
+    // stop() replaces these recorder handlers before it stops anything.
+    const handleInterruption = () => {
+      if (mySession !== this.sessionId || !this.isRecording) return;
+      const error = new VoiceRecorderError(
+        "failed",
+        "The microphone was interrupted. Please try again."
+      );
       const rejectStop = this.pendingStopReject;
       this.pendingStopReject = null;
       this.releaseResources();
-      if (rejectStop) {
-        rejectStop(
-          new VoiceRecorderError(
-            "failed",
-            "Recording encountered an error. Please try again."
-          )
-        );
-      }
+      if (rejectStop) rejectStop(error);
+      else options?.onError?.(error);
     };
+    recorder.onerror = handleInterruption;
+    recorder.onstop = handleInterruption;
+    for (const track of stream.getTracks()) {
+      track.onended = () => {
+        // During stop(), let the recorder finish saving what it captured.
+        if (!this.pendingStopReject) handleInterruption();
+      };
+    }
 
     try {
       recorder.start();
@@ -245,6 +255,7 @@ export class VoiceRecorderController {
       if (options?.onAutoStop) {
         options.onAutoStop();
       } else if (this.recorder && this.recorder.state !== "inactive") {
+        this.recorder.onstop = null;
         try {
           this.recorder.stop();
         } catch {

@@ -86,17 +86,66 @@ export function getDb(): Promise<IDBPDatabase<StoryStageDB>> {
   return dbPromise;
 }
 
+const STORAGE_FULL_MESSAGE =
+  "This device is out of storage space. Delete a book from your bookshelf, then try again.";
+
+async function explainQuota<T>(write: () => Promise<T>): Promise<T> {
+  try {
+    return await write();
+  } catch (err) {
+    if ((err as { name?: string } | null)?.name === "QuotaExceededError") {
+      throw new Error(STORAGE_FULL_MESSAGE, { cause: err });
+    }
+    throw err;
+  }
+}
+
+/**
+ * Read-modify-write in one transaction, so a concurrent edit or delete cannot
+ * slip in between. Refuses to write a page whose book is gone.
+ */
+async function updatePage(
+  pageId: string,
+  change: (page: PageRecord) => PageRecord
+): Promise<void> {
+  const db = await getDb();
+  await explainQuota(async () => {
+    const tx = db.transaction(["books", "pages"], "readwrite");
+    const pages = tx.objectStore("pages");
+    const existing = await pages.get(pageId);
+    if (!existing || !(await tx.objectStore("books").getKey(existing.bookId))) {
+      throw new Error(`Page not found: ${pageId}`);
+    }
+    await Promise.all([pages.put(change(existing)), tx.done]);
+  });
+}
+
+async function updateBook(
+  bookId: string,
+  change: (book: BookRecord) => BookRecord
+): Promise<void> {
+  const db = await getDb();
+  await explainQuota(async () => {
+    const tx = db.transaction("books", "readwrite");
+    const existing = await tx.store.get(bookId);
+    if (!existing) throw new Error(`Book not found: ${bookId}`);
+    await Promise.all([tx.store.put(change(existing)), tx.done]);
+  });
+}
+
 export async function createLocalBook(
   book: BookRecord,
   pages: PageRecord[]
 ): Promise<void> {
   const db = await getDb();
-  const tx = db.transaction(["books", "pages"], "readwrite");
-  await tx.objectStore("books").put(book);
-  for (const page of pages) {
-    await tx.objectStore("pages").put(page);
-  }
-  await tx.done;
+  await explainQuota(async () => {
+    const tx = db.transaction(["books", "pages"], "readwrite");
+    await Promise.all([
+      tx.objectStore("books").put(book),
+      ...pages.map((page) => tx.objectStore("pages").put(page)),
+      tx.done,
+    ]);
+  });
 }
 
 export async function savePageAnalysis(
@@ -104,11 +153,7 @@ export async function savePageAnalysis(
   analysis: PageAnalysisResult,
   updatedBlob?: { blob: Blob; width: number; height: number }
 ): Promise<void> {
-  const db = await getDb();
-  const existing = await db.get("pages", pageId);
-  if (!existing) throw new Error(`Page not found: ${pageId}`);
-
-  await db.put("pages", {
+  await updatePage(pageId, (existing) => ({
     ...existing,
     ...(updatedBlob
       ? {
@@ -120,7 +165,7 @@ export async function savePageAnalysis(
     analysis,
     status: "ready",
     errorMessage: undefined,
-  });
+  }));
 }
 
 export async function applyBookOrder(
@@ -128,11 +173,7 @@ export async function applyBookOrder(
   order: BookOrderResult,
   options?: { keepTitle?: boolean }
 ): Promise<void> {
-  const db = await getDb();
-  const book = await db.get("books", bookId);
-  if (!book) throw new Error(`Book not found: ${bookId}`);
-
-  await db.put("books", {
+  await updateBook(bookId, (book) => ({
     ...book,
     // A re-sort must not replace a title the parent may have chosen.
     title: options?.keepTitle ? book.title : order.suggestedTitle || book.title,
@@ -140,7 +181,7 @@ export async function applyBookOrder(
     orderingConfidence: order.orderingConfidence,
     notesForParent: order.notesForParent,
     updatedAt: Date.now(),
-  });
+  }));
 }
 
 export async function getBookWithOrderedPages(bookId: string): Promise<{
@@ -211,35 +252,31 @@ export async function updatePageStatus(
   status: PageRecord["status"],
   errorMessage?: string
 ): Promise<void> {
-  const db = await getDb();
-  const existing = await db.get("pages", pageId);
-  if (!existing) throw new Error(`Page not found: ${pageId}`);
-
-  await db.put("pages", {
+  await updatePage(pageId, (existing) => ({
     ...existing,
     status,
     errorMessage: status === "error" ? errorMessage : undefined,
-  });
+  }));
 }
 
+/** Pass `null` for the order to change only the title. */
 export async function updateManualBookOrder(
   bookId: string,
-  orderedPageIds: string[],
+  orderedPageIds: string[] | null,
   title?: string
 ): Promise<void> {
-  const db = await getDb();
-  const book = await db.get("books", bookId);
-  if (!book) throw new Error(`Book not found: ${bookId}`);
-
   const trimmedTitle = title?.trim();
-  const reordered = orderedPageIds.join() !== book.orderedPageIds.join();
-  await db.put("books", {
-    ...book,
-    ...(trimmedTitle ? { title: trimmedTitle } : {}),
-    // Gemini's sort confidence no longer describes a hand-arranged order.
-    ...(reordered ? { orderingConfidence: 0 } : {}),
-    orderedPageIds,
-    updatedAt: Date.now(),
+  await updateBook(bookId, (book) => {
+    const nextIds = orderedPageIds ?? book.orderedPageIds;
+    const reordered = nextIds.join() !== book.orderedPageIds.join();
+    return {
+      ...book,
+      ...(trimmedTitle ? { title: trimmedTitle } : {}),
+      // Gemini's sort confidence no longer describes a hand-arranged order.
+      ...(reordered ? { orderingConfidence: 0 } : {}),
+      orderedPageIds: nextIds,
+      updatedAt: Date.now(),
+    };
   });
 }
 

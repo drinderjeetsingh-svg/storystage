@@ -680,6 +680,27 @@ export async function synthesizeSegmentAudio(
   }
 }
 
+const GEMINI_COOLDOWN_MS = 60_000;
+let geminiFailures = 0;
+let geminiCooldownUntil = 0;
+
+/** Shared by Read Aloud and Voice Quest, so neither hammers a failing service. */
+export function isGeminiTtsCoolingDown(): boolean {
+  return Date.now() < geminiCooldownUntil;
+}
+
+export function recordGeminiTtsFailure(): void {
+  geminiFailures += 1;
+  if (geminiFailures >= 2) {
+    geminiCooldownUntil = Date.now() + GEMINI_COOLDOWN_MS;
+  }
+}
+
+export function recordGeminiTtsSuccess(): void {
+  geminiFailures = 0;
+  geminiCooldownUntil = 0;
+}
+
 export interface SynthesizeQuestReplyParams {
   text: string;
   speakerName: string;
@@ -713,11 +734,7 @@ export async function synthesizeQuestReplyAudio(
       ? "narrator"
       : "character";
 
-  if (getVoiceEnginePreference() === "kokoro") {
-    if (!isKokoroLoaded()) {
-      void preloadKokoro().catch(() => {});
-      throw new TtsSynthesisError("UNAVAILABLE", "Soft Local is not ready yet.", false);
-    }
+  const speakLocally = async () => {
     const localVoice = resolveKokoroVoice({
       speakerRole,
       speakerName: speakerName.trim() || "Story Guide",
@@ -728,17 +745,24 @@ export async function synthesizeQuestReplyAudio(
       undefined,
       () => !signal?.aborted
     );
-    return { blob, voiceName: localVoice, source: "kokoro" };
+    return { blob, voiceName: localVoice, source: "kokoro" as const };
+  };
+
+  if (getVoiceEnginePreference() === "kokoro") {
+    if (!isKokoroLoaded()) {
+      void preloadKokoro().catch(() => {});
+      throw new TtsSynthesisError("UNAVAILABLE", "Soft Local is not ready yet.", false);
+    }
+    return speakLocally();
   }
 
-  if (typeof navigator !== "undefined" && !navigator.onLine) {
-    throw new TtsSynthesisError("OFFLINE", "Device is offline.", false);
-  }
-
-  await assertAppCheckReady(signal);
-
-  if (signal?.aborted) {
-    throw new TtsSynthesisError("ABORTED", "Voice Quest reply cancelled.", false);
+  // Gemini can't be used right now: a warm Soft Local beats the browser voice.
+  const offline = typeof navigator !== "undefined" && !navigator.onLine;
+  if (offline || isGeminiTtsCoolingDown()) {
+    if (isKokoroLoaded()) return speakLocally();
+    throw offline
+      ? new TtsSynthesisError("OFFLINE", "Device is offline.", false)
+      : new TtsSynthesisError("UNAVAILABLE", "Gemini voice is cooling down.", false);
   }
 
   const voiceName = resolveVoiceName({
@@ -746,15 +770,40 @@ export async function synthesizeQuestReplyAudio(
     speakerName: speakerName.trim() || "Story Guide",
   });
 
-  const model = getTtsModel(voiceName);
-  const textPart: TextPart = {
-    type: "text",
-    text: cleanText,
-    speechMetadata: {
-      style: buildSpeechStyle(speakerRole, mood),
-    },
-  };
+  try {
+    await assertAppCheckReady(signal);
 
-  const audioBlob = await generateWithBackoff(model, textPart, signal);
-  return { blob: audioBlob, voiceName, source: "gemini" };
+    if (signal?.aborted) {
+      throw new TtsSynthesisError("ABORTED", "Voice Quest reply cancelled.", false);
+    }
+
+    const model = getTtsModel(voiceName);
+    const textPart: TextPart = {
+      type: "text",
+      text: cleanText,
+      speechMetadata: {
+        style: buildSpeechStyle(speakerRole, mood),
+      },
+    };
+
+    const audioBlob = await generateWithBackoff(model, textPart, signal);
+    recordGeminiTtsSuccess();
+    return { blob: audioBlob, voiceName, source: "gemini" };
+  } catch (err) {
+    if (
+      signal?.aborted ||
+      (err instanceof TtsSynthesisError && err.code === "ABORTED")
+    ) {
+      throw err;
+    }
+    recordGeminiTtsFailure();
+    if (isKokoroLoaded()) {
+      try {
+        return await speakLocally();
+      } catch {
+        // Fall through to the Gemini error so the browser voice can take over.
+      }
+    }
+    throw classifyError(err, signal);
+  }
 }

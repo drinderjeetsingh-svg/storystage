@@ -463,10 +463,12 @@ export async function importAndProcessBook(
       );
       await applyBookOrder(bookId, finalOrder);
     } catch (err) {
-      if (!signal?.aborted) {
-        const msg = err instanceof Error ? err.message : "Auto-ordering failed";
-        warnings.push(`Could not auto-sort pages (${msg}). Upload order kept.`);
-      }
+      const msg = err instanceof Error ? err.message : "Auto-ordering failed";
+      warnings.push(
+        signal?.aborted
+          ? "Sorting was cancelled. Upload order kept."
+          : `Could not auto-sort pages (${msg}). Upload order kept.`
+      );
     }
   }
 
@@ -485,11 +487,24 @@ export async function importAndProcessBook(
   return { bookId, readyCount, errorCount };
 }
 
-const activeRetries = new Map<string, Promise<PageRecord>>();
+interface ActiveRetry {
+  bookId: string;
+  controller: AbortController;
+  promise: Promise<PageRecord>;
+}
+
+const activeRetries = new Map<string, ActiveRetry>();
 
 /** A retry that is still running, even if the view that started it has closed. */
 export function getActiveRetry(pageId: string): Promise<PageRecord> | undefined {
-  return activeRetries.get(pageId);
+  return activeRetries.get(pageId)?.promise;
+}
+
+/** Call before deleting a book, so its retries stop spending Gemini quota. */
+export function cancelRetriesForBook(bookId: string): void {
+  for (const retry of activeRetries.values()) {
+    if (retry.bookId === bookId) retry.controller.abort();
+  }
 }
 
 export function retrySinglePageAnalysis(
@@ -497,18 +512,22 @@ export function retrySinglePageAnalysis(
   pageId: string
 ): Promise<PageRecord> {
   const running = activeRetries.get(pageId);
-  if (running) return running;
+  if (running) return running.promise;
 
-  const retry = analyzeSavedPage(bookId, pageId).finally(() => {
-    activeRetries.delete(pageId);
-  });
-  activeRetries.set(pageId, retry);
-  return retry;
+  const controller = new AbortController();
+  const promise = analyzeSavedPage(bookId, pageId, controller.signal).finally(
+    () => {
+      activeRetries.delete(pageId);
+    }
+  );
+  activeRetries.set(pageId, { bookId, controller, promise });
+  return promise;
 }
 
 async function analyzeSavedPage(
   bookId: string,
-  pageId: string
+  pageId: string,
+  signal: AbortSignal
 ): Promise<PageRecord> {
   const bundle = await getBookWithOrderedPages(bookId);
   if (!bundle) throw new Error(`Book not found: ${bookId}`);
@@ -518,10 +537,14 @@ async function analyzeSavedPage(
 
   await updatePageStatus(pageId, "analyzing");
   try {
+    signal.throwIfAborted();
     const { analysis, rotatedImage } = await analyzePageWithSingleRotationPass(
       pageId,
-      page.imageBlob
+      page.imageBlob,
+      undefined,
+      signal
     );
+    signal.throwIfAborted();
     if (!rotatedImage) {
       await savePageAnalysis(pageId, analysis);
     }
@@ -529,6 +552,7 @@ async function analyzeSavedPage(
     const msg = err instanceof Error ? err.message : "Retry failed";
     // A page that was already read keeps that reading and stays usable.
     if (page.analysis) await updatePageStatus(pageId, "ready");
+    else if (signal.aborted) await updatePageStatus(pageId, "pending");
     else await updatePageStatus(pageId, "error", msg);
     throw err;
   }
