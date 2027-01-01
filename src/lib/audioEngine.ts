@@ -194,21 +194,24 @@ async function fetchAndDecodeBuffer(
   if (existing) return existing;
 
   const task = (async (): Promise<AudioBuffer | null> => {
+    // A dropped connection or server error is worth retrying on the next tap.
+    let received = false;
     try {
       const res = await fetch(url);
       const contentType = (res.headers.get("content-type") || "").toLowerCase();
       // Guard against Firebase Hosting SPA rewrite returning index.html with HTTP 200.
       if (!res.ok || contentType.includes("text/html")) {
-        missingUrls.add(url);
+        if (res.status < 500) missingUrls.add(url);
         return null;
       }
 
       const raw = await res.arrayBuffer();
+      received = true;
       const decoded = await ctx.decodeAudioData(raw);
       bufferCache.set(url, decoded);
       return decoded;
     } catch {
-      missingUrls.add(url);
+      if (received) missingUrls.add(url);
       return null;
     } finally {
       inFlightFetches.delete(url);

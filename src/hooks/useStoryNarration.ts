@@ -138,6 +138,9 @@ function getFallbackStatusNote(
   if (engine === "kokoro") {
     return "Using browser voice (local soft voice unavailable on this device).";
   }
+  if (err instanceof TtsSynthesisError && err.code === "APP_CHECK") {
+    return `Using browser voice. ${err.message}`;
+  }
   if (coolingDown) {
     return "Using browser voice while Gemini voice cools down.";
   }
@@ -190,6 +193,8 @@ export function useStoryNarration({
   );
   const autoTurnTimerRef = useRef<number | null>(null);
   const pendingAutoPlayPageRef = useRef<number | null>(null);
+  // Set once a page has been read to the end and only the page turn remains.
+  const finishedPageRef = useRef<number | null>(null);
   const startSegmentRef = useRef<
     ((pageIndex: number, segmentIndex: number) => void) | null
   >(null);
@@ -313,6 +318,7 @@ export function useStoryNarration({
     (clearNote = false) => {
       runIdRef.current += 1;
       pendingAutoPlayPageRef.current = null;
+      finishedPageRef.current = null;
       clearTimers();
       abortActiveRequests();
       teardownSourceNode();
@@ -374,6 +380,7 @@ export function useStoryNarration({
   const scheduleEndOfPage = useCallback(
     (runId: number, pageIndex: number, delayMs: number) => {
       clearTimers();
+      finishedPageRef.current = pageIndex;
       const totalPages = pagesRef.current.length;
       if (autoTurnRef.current && pageIndex < totalPages - 1) {
         const targetIndex = pageIndex + 1;
@@ -660,6 +667,7 @@ export function useStoryNarration({
 
       runIdRef.current += 1;
       const runId = runIdRef.current;
+      finishedPageRef.current = null;
       clearTimers();
       abortActiveRequests(
         page ? `${voiceEngineRef.current}:${page.id}:${segmentIndex}` : undefined
@@ -837,6 +845,15 @@ export function useStoryNarration({
     const page = pagesRef.current[pageIndex];
     const segments = getSpeakableSegments(page);
 
+    // Paused between the last sentence and the page turn: just turn the page.
+    if (currentStatus === "paused" && finishedPageRef.current === pageIndex) {
+      runIdRef.current += 1;
+      statusRef.current = "playing";
+      setStatus("playing");
+      scheduleEndOfPage(runIdRef.current, pageIndex, 0);
+      return;
+    }
+
     if (
       currentStatus === "paused" &&
       page &&
@@ -884,7 +901,7 @@ export function useStoryNarration({
         ? activeSegmentIndexRef.current
         : 0;
     startSegment(pageIndex, startIdx);
-  }, [pauseInternal, playBufferFromOffset, startSegment]);
+  }, [pauseInternal, playBufferFromOffset, scheduleEndOfPage, startSegment]);
 
   const playFromSegment = useCallback(
     (segmentIndex: number) => {

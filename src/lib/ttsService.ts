@@ -6,7 +6,7 @@ import {
   type TextPart,
 } from "firebase/ai";
 import { getCachedAudio, putCachedAudio } from "./db";
-import { ai, assertAppCheckReady } from "./firebase";
+import { ai, AppCheckTokenError, assertAppCheckReady } from "./firebase";
 import {
   isKokoroLoaded,
   KOKORO_MODEL_ID,
@@ -82,7 +82,11 @@ const modelCache = new Map<string, GenerativeModel>();
 // Requests still running, keyed by audio cache key, so that playback can join a
 // prefetch of the same sentence instead of paying for it twice.
 const inFlightGemini = new Map<string, Promise<Blob>>();
-const inFlightKokoro = new Map<string, Promise<Blob>>();
+// Each local job remembers who asked, so a queued one nobody wants is skipped.
+const inFlightKokoro = new Map<
+  string,
+  { promise: Promise<Blob>; signals: (AbortSignal | undefined)[] }
+>();
 
 // Appended to the cache model name so clips made by the old WebGPU q8 path
 // are not replayed.
@@ -94,6 +98,7 @@ export type TtsErrorCode =
   | "RATE_LIMITED"
   | "UNAVAILABLE"
   | "OFFLINE"
+  | "APP_CHECK"
   | "NETWORK"
   | "UNKNOWN";
 
@@ -311,6 +316,9 @@ function classifyError(err: unknown, signal?: AbortSignal): TtsSynthesisError {
   if (typeof navigator !== "undefined" && !navigator.onLine) {
     return new TtsSynthesisError("OFFLINE", "Device is offline.", false);
   }
+  if (err instanceof AppCheckTokenError) {
+    return new TtsSynthesisError("APP_CHECK", err.message, false);
+  }
 
   const msg = err instanceof Error ? err.message : String(err);
   if (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) {
@@ -465,17 +473,23 @@ async function synthesizeWithKokoroAndCache(params: {
 
   let audioBlob: Blob;
   try {
-    let pending = inFlightKokoro.get(cacheKey);
-    if (!pending) {
-      pending = synthesizeKokoroAudio(cleanText, voiceName, onLocalProgress).finally(
-        () => inFlightKokoro.delete(cacheKey)
-      );
-      inFlightKokoro.set(cacheKey, pending);
-    } else if (onLocalProgress) {
+    let job = inFlightKokoro.get(cacheKey);
+    if (!job) {
+      const signals = [signal];
+      const promise = synthesizeKokoroAudio(
+        cleanText,
+        voiceName,
+        onLocalProgress,
+        () => signals.some((s) => !s?.aborted)
+      ).finally(() => inFlightKokoro.delete(cacheKey));
+      job = { promise, signals };
+      inFlightKokoro.set(cacheKey, job);
+    } else {
+      job.signals.push(signal);
       // Keep reporting download progress to the caller that joined late.
-      void preloadKokoro(onLocalProgress).catch(() => {});
+      if (onLocalProgress) void preloadKokoro(onLocalProgress).catch(() => {});
     }
-    audioBlob = await pending;
+    audioBlob = await job.promise;
   } catch (err) {
     if (signal?.aborted) {
       throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
@@ -658,7 +672,8 @@ export async function synthesizeSegmentAudio(
       }
     }
 
-    throw err;
+    // Typed, so the player can say why it fell back (App Check, quota, offline).
+    throw classifyError(err, signal);
   }
 }
 

@@ -20,11 +20,6 @@ const ALLOWED_VOICES = new Set<KokoroVoiceId>([
 
 const DEFAULT_STORY_SPEED = 0.94;
 
-interface FileProgressState {
-  loaded: number;
-  total: number;
-}
-
 interface RawProgressEvent {
   status?: string;
   file?: string;
@@ -38,7 +33,6 @@ let loadPromise: Promise<KokoroTTS> | null = null;
 let synthesisQueue: Promise<void> = Promise.resolve();
 let maxReportedPercent = 0;
 const progressListeners = new Set<KokoroProgressListener>();
-const fileProgress = new Map<string, FileProgressState>();
 
 function fnv1aHashUint(input: string): number {
   let hash = 0x811c9dc5;
@@ -81,36 +75,15 @@ function emitProgress(percent: number): void {
 }
 
 function handleTransformersProgress(event: RawProgressEvent): void {
-  if (event.status === "ready") {
-    emitProgress(100);
+  // The small config files each finish at once; only the model weights are
+  // large enough for their progress to mean anything.
+  if (!event.file?.endsWith(".onnx")) return;
+  const { loaded, total } = event;
+  if (typeof loaded !== "number" || typeof total !== "number" || total <= 0) {
     return;
   }
-
-  const fileKey = event.file || "model";
-  if (
-    typeof event.loaded === "number" &&
-    typeof event.total === "number" &&
-    event.total > 0
-  ) {
-    fileProgress.set(fileKey, {
-      loaded: Math.min(event.loaded, event.total),
-      total: event.total,
-    });
-    let loadedSum = 0;
-    let totalSum = 0;
-    for (const entry of fileProgress.values()) {
-      loadedSum += entry.loaded;
-      totalSum += entry.total;
-    }
-    if (totalSum > 0) {
-      emitProgress((loadedSum / totalSum) * 100);
-      return;
-    }
-  }
-
-  if (typeof event.progress === "number" && Number.isFinite(event.progress)) {
-    emitProgress(event.progress);
-  }
+  // 100% is reserved for a model that is ready to speak.
+  emitProgress(Math.min(99, (loaded / total) * 100));
 }
 
 function encodeFloat32PcmAsWav(samples: Float32Array, sampleRate: number): Blob {
@@ -173,7 +146,6 @@ async function getOrLoadKokoro(
 
   if (!loadPromise) {
     maxReportedPercent = 0;
-    fileProgress.clear();
     emitProgress(1);
 
     loadPromise = (async () => {
@@ -196,7 +168,6 @@ async function getOrLoadKokoro(
       .catch((err) => {
         loadedInstance = null;
         maxReportedPercent = 0;
-        fileProgress.clear();
         throw err;
       })
       .finally(() => {
@@ -227,7 +198,8 @@ export async function preloadKokoro(
 export async function synthesizeKokoroAudio(
   text: string,
   voice?: string,
-  onProgress?: KokoroProgressListener
+  onProgress?: KokoroProgressListener,
+  isStillWanted?: () => boolean
 ): Promise<Blob> {
   const cleanText = text.trim();
   if (!cleanText) {
@@ -238,6 +210,10 @@ export async function synthesizeKokoroAudio(
   const selectedVoice = normalizeVoiceId(voice);
 
   const runTask = async (): Promise<Blob> => {
+    // The page may have been turned while this job waited its turn.
+    if (isStillWanted && !isStillWanted()) {
+      throw new DOMException("Speech is no longer needed.", "AbortError");
+    }
     const rawAudio = await tts.generate(cleanText, {
       voice: selectedVoice,
       speed: DEFAULT_STORY_SPEED,

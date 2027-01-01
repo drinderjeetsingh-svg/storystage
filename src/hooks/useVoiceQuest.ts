@@ -10,6 +10,7 @@ import {
   unlockAudio,
 } from "../lib/audioEngine";
 import type { PageRecord } from "../lib/db";
+import { AppCheckTokenError } from "../lib/firebase";
 import { runStageCVoiceQuest, type QuestContext } from "../lib/geminiStages";
 import type { QuestTurnResult } from "../lib/schemas";
 import type { SfxTag } from "../lib/sfx";
@@ -826,7 +827,9 @@ export function useVoiceQuest({
             ? err.message
             : "The story guide couldn't hear that just now.";
         const friendly =
-          msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")
+          err instanceof AppCheckTokenError
+            ? msg
+            : msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")
             ? "The story guide is catching its breath — please try again in a moment."
             : msg.toLowerCase().includes("offline") ||
                 (typeof navigator !== "undefined" && !navigator.onLine)
