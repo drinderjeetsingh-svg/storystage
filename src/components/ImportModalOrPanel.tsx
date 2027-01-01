@@ -202,7 +202,7 @@ export function ImportModalOrPanel({
         <input
           ref={photoInputRef}
           type="file"
-          accept="image/*"
+          accept="image/*,.heic,.heif"
           multiple
           disabled={isLocked}
           onChange={handleFileInputChange}
