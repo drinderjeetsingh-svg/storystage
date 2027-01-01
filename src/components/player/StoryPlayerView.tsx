@@ -358,7 +358,11 @@ export function StoryPlayerView({
       return;
     }
     const target = e.target as HTMLElement | null;
-    if (target?.closest("button, [data-hotspot], [data-no-swipe]")) {
+    // Hotspots cover much of the artwork, so a swipe may start on one. A tap
+    // still reaches it; only other controls opt out of swiping.
+    const onOtherControl =
+      target?.closest("button") && !target.closest("[data-hotspot]");
+    if (onOtherControl || target?.closest("[data-no-swipe]")) {
       touchStartRef.current = null;
       return;
     }

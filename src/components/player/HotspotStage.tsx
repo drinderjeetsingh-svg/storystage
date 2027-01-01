@@ -167,7 +167,7 @@ export function HotspotStage({
                 <span
                   role="status"
                   aria-live="polite"
-                  className={`story-bubble-pop pointer-events-none absolute left-1/2 z-20 inline-flex max-w-[11rem] -translate-x-1/2 items-center gap-1 rounded-full border border-amber-300 bg-[#FFFDF9]/95 px-2.5 py-0.5 text-[11px] font-extrabold whitespace-nowrap text-amber-900 shadow-md ${
+                  className={`story-bubble-pop pointer-events-none absolute left-1/2 z-20 inline-flex max-w-[11rem] items-center gap-1 rounded-full border border-amber-300 bg-[#FFFDF9]/95 px-2.5 py-0.5 text-[11px] font-extrabold whitespace-nowrap text-amber-900 shadow-md ${
                     ymin >= 140 ? "-top-7" : "top-2"
                   }`}
                 >

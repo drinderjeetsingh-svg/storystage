@@ -3,6 +3,7 @@ import { lazy, Suspense, useState } from "react";
 import { BookHeart, HardDrive, Loader2 } from "lucide-react";
 import { BookReviewView } from "./components/BookReviewView";
 import { BookshelfView } from "./components/BookshelfView";
+import { PlayerErrorBoundary } from "./components/PlayerErrorBoundary";
 
 const StoryPlayerView = lazy(() =>
   import("./components/player/StoryPlayerView").then((m) => ({
@@ -74,15 +75,17 @@ export default function App() {
 
   if (view === "player" && activeBookId) {
     return (
-      <Suspense fallback={<StoryPlayerLoadingFallback />}>
-        <StoryPlayerView
-          bookId={activeBookId}
-          initialPageIndex={playerStartPageIndex}
-          backTarget={playerReturnView}
-          onExitToReview={handleExitPlayerToReview}
-          onExitToBookshelf={handleBackToShelf}
-        />
-      </Suspense>
+      <PlayerErrorBoundary onExit={handleBackToShelf}>
+        <Suspense fallback={<StoryPlayerLoadingFallback />}>
+          <StoryPlayerView
+            bookId={activeBookId}
+            initialPageIndex={playerStartPageIndex}
+            backTarget={playerReturnView}
+            onExitToReview={handleExitPlayerToReview}
+            onExitToBookshelf={handleBackToShelf}
+          />
+        </Suspense>
+      </PlayerErrorBoundary>
     );
   }
 

@@ -323,6 +323,11 @@
     display: none;
   }
 
+  /* Without the pop-in animation, keep bubbles centered on their anchor. */
+  .story-bubble-pop {
+    transform: translate(-50%, 0);
+  }
+
   .story-hotspot-hint {
     box-shadow: inset 0 0 0 2px rgba(251, 191, 36, 0.85);
     opacity: 0.9;

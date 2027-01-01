@@ -728,6 +728,7 @@ export function useVoiceQuest({
 
       const context = buildQuestContext();
       const activeIdx = context.activePageIndex;
+      const askedPageId = pagesRef.current[activeIdx]?.id;
       const activePageHotspots =
         pagesRef.current[activeIdx]?.analysis?.hotspots ?? [];
 
@@ -740,9 +741,14 @@ export function useVoiceQuest({
 
         const actionBadges: string[] = [];
         let didJump = false;
+        // If the page was turned while waiting, still answer, but don't
+        // spotlight or jump: both were meant for the page that was asked about.
+        const stillOnAskedPage =
+          pagesRef.current[currentPageIndexRef.current]?.id === askedPageId;
 
         // 1. Page Jump (without closing drawer or cancelling spoken reply)
         if (
+          stillOnAskedPage &&
           result.jumpToPageIndex >= 0 &&
           result.jumpToPageIndex !== activeIdx &&
           result.jumpToPageIndex < pagesRef.current.length
@@ -772,7 +778,7 @@ export function useVoiceQuest({
         }
 
         // 3. Hotspot Pulse (only on the current page if no jump occurred)
-        if (result.highlightHotspotId && !didJump) {
+        if (stillOnAskedPage && result.highlightHotspotId && !didJump) {
           const matchedHotspot = activePageHotspots.find(
             (h) => h.id === result.highlightHotspotId
           );
