@@ -127,7 +127,7 @@ async function detectDeviceAndDtype(): Promise<{
     try {
       const adapter = await (navigator as NavigatorWithGpu).gpu?.requestAdapter();
       if (adapter) {
-        return { device: "webgpu", dtype: "fp32" };
+        return { device: "webgpu", dtype: "q8" };
       }
     } catch {
       // Fall back cleanly to quantized WASM
@@ -205,13 +205,28 @@ async function getOrLoadKokoro(
         detectDeviceAndDtype(),
       ]);
 
-      const instance = await KokoroTtsClass.from_pretrained(KOKORO_MODEL_ID, {
-        device: runtime.device,
-        dtype: runtime.dtype,
-        progress_callback: (info) => {
-          handleTransformersProgress(info as RawProgressEvent);
-        },
-      });
+      const loadWithRuntime = (device: "webgpu" | "wasm", dtype: "q8") =>
+        KokoroTtsClass.from_pretrained(KOKORO_MODEL_ID, {
+          device,
+          dtype,
+          progress_callback: (info) => {
+            handleTransformersProgress(info as RawProgressEvent);
+          },
+        });
+
+      let instance: KokoroTTS;
+      if (runtime.device === "webgpu") {
+        try {
+          instance = await loadWithRuntime("webgpu", "q8");
+        } catch {
+          // Fall back cleanly to WASM q8 if WebGPU rejects q8 quantization.
+          fileProgress.clear();
+          maxReportedPercent = 0;
+          instance = await loadWithRuntime("wasm", "q8");
+        }
+      } else {
+        instance = await loadWithRuntime("wasm", "q8");
+      }
 
       loadedInstance = instance;
       emitProgress(100);
