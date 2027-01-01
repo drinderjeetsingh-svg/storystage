@@ -501,6 +501,6 @@ export async function rerunAutoOrderForBook(
     bundle.pages,
     new Set(readyPages.map((p) => p.id))
   );
-  await applyBookOrder(bookId, finalOrder);
+  await applyBookOrder(bookId, finalOrder, { keepTitle: true });
   return finalOrder;
 }

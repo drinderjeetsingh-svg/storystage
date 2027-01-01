@@ -5,6 +5,7 @@ import {
   type GenerationConfig,
   type Part,
 } from "firebase/ai";
+import { z } from "zod";
 import { ai, assertAppCheckReady, GEMINI_MODEL } from "./firebase";
 import { blobToBase64 } from "./mediaPrep";
 import {
@@ -153,7 +154,7 @@ export async function runStageAAnalyzePage(
     },
   };
 
-  return withBackoff(async () => {
+  const analyze = () => withBackoff(async () => {
     const result = await model.generateContent(
       [imagePart, "Analyze this single book page according to the JSON schema."],
       signal ? { signal } : undefined
@@ -164,6 +165,15 @@ export async function runStageAAnalyzePage(
       hotspots: sanitizeHotspots(parsed.hotspots),
     };
   }, 3, signal);
+
+  try {
+    return await analyze();
+  } catch (err) {
+    // One more request only, to keep quota use bounded.
+    const unreadable = err instanceof SyntaxError || err instanceof z.ZodError;
+    if (!unreadable || signal?.aborted) throw err;
+    return analyze();
+  }
 }
 
 // ---------- Stage B: Lightweight Multi-Page Alignment (Text-Only) ----------

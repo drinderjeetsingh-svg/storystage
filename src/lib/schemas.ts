@@ -12,8 +12,10 @@ export const SegmentZod = z.object({
   speakerRole: z.enum(["narrator", "character"]),
   speakerName: z.string(),
   text: z.string(),
-  mood: z.enum(["calm", "warm", "playful", "excited", "suspenseful", "gentle"]),
-  ambientSfxTag: sfxEnum,
+  mood: z
+    .enum(["calm", "warm", "playful", "excited", "suspenseful", "gentle"])
+    .catch("warm"),
+  ambientSfxTag: sfxEnum.catch("none"),
 });
 
 export const HotspotZod = z.object({
@@ -21,24 +23,40 @@ export const HotspotZod = z.object({
   label: z.string(),
   category: z.enum(["animal", "water", "weather", "nature", "object", "character"]),
   box2d: z.tuple([z.number(), z.number(), z.number(), z.number()]),
-  sfxTag: sfxEnum,
-  tapAnimation: z.enum(["wobble", "ripple", "bounce", "sparkle", "sway"]),
+  sfxTag: sfxEnum.catch("none"),
+  tapAnimation: z.enum(["wobble", "ripple", "bounce", "sparkle", "sway"]).catch("wobble"),
   spokenReaction: z.string(),
   confidence: z.number(),
 });
 
+/** Accepts -90 or 360; any other unexpected angle leaves the image as it is. */
+const rotationZod = z.preprocess(
+  (v) => (typeof v === "number" ? ((v % 360) + 360) % 360 : v),
+  z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]).catch(0)
+);
+
+/** Drops malformed hotspots (such as a three-number box) and keeps the rest. */
+const hotspotListZod = z.array(z.unknown()).transform((items) =>
+  items.flatMap((item) => {
+    const parsed = HotspotZod.safeParse(item);
+    return parsed.success ? [parsed.data] : [];
+  })
+);
+
 export const PageAnalysisZod = z.object({
-  detectedPageNumber: z.number().int(),
-  pageRole: z.enum(["cover", "title", "story", "endpage", "copyright", "unknown"]),
-  rotationFixDegrees: z.union([z.literal(0), z.literal(90), z.literal(180), z.literal(270)]),
-  isTwoPageSpread: z.boolean(),
-  spineSplitX: z.number().int(),
+  detectedPageNumber: z.number().int().catch(-1),
+  pageRole: z
+    .enum(["cover", "title", "story", "endpage", "copyright", "unknown"])
+    .catch("unknown"),
+  rotationFixDegrees: rotationZod,
+  isTwoPageSpread: z.boolean().catch(false),
+  spineSplitX: z.number().int().catch(-1),
   ocrFullText: z.string(),
   firstSentence: z.string(),
   lastSentence: z.string(),
   visualSummary: z.string(),
   segments: z.array(SegmentZod),
-  hotspots: z.array(HotspotZod),
+  hotspots: hotspotListZod,
 });
 
 export type PageAnalysisResult = z.infer<typeof PageAnalysisZod>;
@@ -112,6 +130,7 @@ export const pageAnalysisResponseSchema = Schema.object({
 /** Clamp boxes to 0..1000, drop low-confidence or tiny artifacts, cap at 6. */
 export function sanitizeHotspots(hotspots: HotspotItem[]): HotspotItem[] {
   const clamp = (v: number) => Math.max(0, Math.min(1000, Math.round(v)));
+  const usedIds = new Set<string>();
 
   return hotspots
     .filter((h) => h.confidence >= 0.55)
@@ -135,7 +154,14 @@ export function sanitizeHotspots(hotspots: HotspotItem[]): HotspotItem[] {
       const areaFraction = (height * width) / 1_000_000;
       return height > 20 && width > 20 && areaFraction >= 0.015;
     })
-    .slice(0, 6);
+    .slice(0, 6)
+    .map((h) => {
+      // Taps and spotlights look hotspots up by id, so ids must be unique.
+      let id = h.id;
+      for (let n = 2; usedIds.has(id); n++) id = `${h.id}_${n}`;
+      usedIds.add(id);
+      return { ...h, id };
+    });
 }
 
 // ---------- Stage B: Multi-Page Ordering ----------

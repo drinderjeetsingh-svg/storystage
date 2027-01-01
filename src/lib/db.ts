@@ -117,7 +117,8 @@ export async function savePageAnalysis(
 
 export async function applyBookOrder(
   bookId: string,
-  order: BookOrderResult
+  order: BookOrderResult,
+  options?: { keepTitle?: boolean }
 ): Promise<void> {
   const db = await getDb();
   const book = await db.get("books", bookId);
@@ -125,7 +126,8 @@ export async function applyBookOrder(
 
   await db.put("books", {
     ...book,
-    title: order.suggestedTitle || book.title,
+    // A re-sort must not replace a title the parent may have chosen.
+    title: options?.keepTitle ? book.title : order.suggestedTitle || book.title,
     orderedPageIds: order.orderedPageIds,
     orderingConfidence: order.orderingConfidence,
     notesForParent: order.notesForParent,
