@@ -1,0 +1,856 @@
+// src/hooks/useStoryNarration.ts
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  getUnlockedAudioContext,
+  isMuted,
+  playSfx,
+  subscribeMuteChange,
+  unlockAudio,
+} from "../lib/audioEngine";
+import type { PageRecord } from "../lib/db";
+import {
+  synthesizeSegmentAudio,
+  TtsSynthesisError,
+  type StorySegment,
+} from "../lib/ttsService";
+
+export type NarrationStatus = "idle" | "loading" | "playing" | "paused";
+export type NarrationVoiceSource = "idle" | "gemini" | "cache" | "browser";
+
+export interface NarrationState {
+  status: NarrationStatus;
+  activeSegmentIndex: number | null;
+  voiceSource: NarrationVoiceSource;
+  autoTurnPages: boolean;
+  statusNote: string | null;
+}
+
+export interface UseStoryNarrationOptions {
+  bookId: string;
+  pages: PageRecord[];
+  currentPageIndex: number;
+  onAdvancePage: () => void;
+}
+
+export interface UseStoryNarrationResult extends NarrationState {
+  togglePlayPause: () => void;
+  playFromSegment: (segmentIndex: number) => void;
+  stop: () => void;
+  setAutoTurnPages: (enabled: boolean) => void;
+  dismissStatusNote: () => void;
+}
+
+const GEMINI_COOLDOWN_MS = 60_000;
+const AUTO_TURN_DELAY_MS = 650;
+const WORDLESS_PAGE_DELAY_MS = 1500;
+
+const BROWSER_VOICE_TUNING: Record<
+  StorySegment["mood"],
+  { rate: number; pitch: number }
+> = {
+  calm: { rate: 0.9, pitch: 0.98 },
+  gentle: { rate: 0.92, pitch: 1.0 },
+  warm: { rate: 0.96, pitch: 1.02 },
+  suspenseful: { rate: 0.88, pitch: 0.95 },
+  playful: { rate: 1.05, pitch: 1.1 },
+  excited: { rate: 1.08, pitch: 1.12 },
+};
+
+export function getSpeakableSegments(
+  page: PageRecord | undefined
+): StorySegment[] {
+  if (!page?.analysis) return [];
+
+  if (page.analysis.segments.length > 0) {
+    return page.analysis.segments;
+  }
+
+  const ocrText = page.analysis.ocrFullText.trim();
+  if (ocrText) {
+    return [
+      {
+        speakerRole: "narrator",
+        speakerName: "Narrator",
+        text: ocrText,
+        mood: "warm",
+        ambientSfxTag: "none",
+      },
+    ];
+  }
+
+  const visualSummary = page.analysis.visualSummary.trim();
+  if (visualSummary) {
+    return [
+      {
+        speakerRole: "narrator",
+        speakerName: "Narrator",
+        text: visualSummary,
+        mood: "gentle",
+        ambientSfxTag: "none",
+      },
+    ];
+  }
+
+  return [];
+}
+
+function pickBrowserEnglishVoice(): SpeechSynthesisVoice | null {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+    return null;
+  }
+  const voices = window.speechSynthesis.getVoices();
+  if (voices.length === 0) return null;
+
+  const englishVoices = voices.filter((v) =>
+    v.lang.toLowerCase().startsWith("en")
+  );
+  if (englishVoices.length === 0) return voices[0] ?? null;
+
+  const preferredNames = ["samantha", "karen", "moira", "aria", "jenny", "google us english"];
+  for (const needle of preferredNames) {
+    const match = englishVoices.find((v) =>
+      v.name.toLowerCase().includes(needle)
+    );
+    if (match) return match;
+  }
+
+  const natural = englishVoices.find((v) =>
+    v.name.toLowerCase().includes("natural") ||
+    v.name.toLowerCase().includes("enhanced")
+  );
+  return natural ?? englishVoices.find((v) => v.localService) ?? englishVoices[0];
+}
+
+function getFallbackStatusNote(err: unknown, coolingDown: boolean): string {
+  if (coolingDown) {
+    return "Using browser voice while Gemini voice cools down.";
+  }
+  if (err instanceof TtsSynthesisError) {
+    if (err.code === "RATE_LIMITED") {
+      return "Using browser voice (Gemini quota busy).";
+    }
+    if (err.code === "OFFLINE") {
+      return "Using browser voice (offline mode).";
+    }
+    if (err.code === "UNAVAILABLE") {
+      return "Using browser voice (Gemini voice temporarily busy).";
+    }
+  }
+  return "Using browser voice (Gemini voice unavailable).";
+}
+
+export function useStoryNarration({
+  bookId,
+  pages,
+  currentPageIndex,
+  onAdvancePage,
+}: UseStoryNarrationOptions): UseStoryNarrationResult {
+  const [status, setStatus] = useState<NarrationStatus>("idle");
+  const [activeSegmentIndex, setActiveSegmentIndex] = useState<number | null>(
+    null
+  );
+  const [voiceSource, setVoiceSource] = useState<NarrationVoiceSource>("idle");
+  const [autoTurnPages, setAutoTurnPagesState] = useState(true);
+  const [statusNote, setStatusNote] = useState<string | null>(null);
+
+  const statusRef = useRef<NarrationStatus>("idle");
+  const autoTurnRef = useRef(true);
+  const pagesRef = useRef(pages);
+  const currentPageIndexRef = useRef(currentPageIndex);
+  const bookIdRef = useRef(bookId);
+  const onAdvancePageRef = useRef(onAdvancePage);
+
+  const runIdRef = useRef(0);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const autoTurnTimerRef = useRef<number | null>(null);
+  const pendingAutoPlayPageRef = useRef<number | null>(null);
+  const startSegmentRef = useRef<
+    ((pageIndex: number, segmentIndex: number) => void) | null
+  >(null);
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
+  const gainNodeRef = useRef<GainNode | null>(null);
+  const activeBufferRef = useRef<AudioBuffer | null>(null);
+  const activeBufferPageIdRef = useRef<string | null>(null);
+  const activeSegmentIndexRef = useRef<number | null>(null);
+  const activeVoiceSourceRef = useRef<NarrationVoiceSource>("idle");
+  const playbackStartedAtRef = useRef(0);
+  const pauseOffsetRef = useRef(0);
+  const usingBrowserFallbackRef = useRef(false);
+  const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+
+  const geminiFailuresRef = useRef(0);
+  const geminiCooldownUntilRef = useRef(0);
+
+  useEffect(() => {
+    statusRef.current = status;
+  }, [status]);
+
+  useEffect(() => {
+    pagesRef.current = pages;
+    currentPageIndexRef.current = currentPageIndex;
+    bookIdRef.current = bookId;
+    onAdvancePageRef.current = onAdvancePage;
+  }, [pages, currentPageIndex, bookId, onAdvancePage]);
+
+  const setAutoTurnPages = useCallback((enabled: boolean) => {
+    autoTurnRef.current = enabled;
+    setAutoTurnPagesState(enabled);
+  }, []);
+
+  const dismissStatusNote = useCallback(() => {
+    setStatusNote(null);
+  }, []);
+
+  const clearTimers = useCallback(() => {
+    if (autoTurnTimerRef.current !== null) {
+      window.clearTimeout(autoTurnTimerRef.current);
+      autoTurnTimerRef.current = null;
+    }
+  }, []);
+
+  const teardownSourceNode = useCallback(() => {
+    const src = sourceNodeRef.current;
+    const gain = gainNodeRef.current;
+    sourceNodeRef.current = null;
+    gainNodeRef.current = null;
+    if (src) {
+      src.onended = null;
+      try {
+        src.stop();
+      } catch {
+        // Already stopped
+      }
+      try {
+        src.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    }
+    if (gain) {
+      try {
+        gain.disconnect();
+      } catch {
+        // Already disconnected
+      }
+    }
+  }, []);
+
+  const cancelBrowserSpeech = useCallback(() => {
+    const currentUtterance = utteranceRef.current;
+    if (currentUtterance) {
+      currentUtterance.onend = null;
+      currentUtterance.onerror = null;
+      utteranceRef.current = null;
+    }
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        // Non-fatal
+      }
+    }
+  }, []);
+
+  const abortActiveRequests = useCallback(() => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+  }, []);
+
+  const resetActiveBuffer = useCallback(() => {
+    activeBufferRef.current = null;
+    activeBufferPageIdRef.current = null;
+    pauseOffsetRef.current = 0;
+    playbackStartedAtRef.current = 0;
+    usingBrowserFallbackRef.current = false;
+  }, []);
+
+  const stopInternal = useCallback(
+    (clearNote = false) => {
+      runIdRef.current += 1;
+      pendingAutoPlayPageRef.current = null;
+      clearTimers();
+      abortActiveRequests();
+      teardownSourceNode();
+      cancelBrowserSpeech();
+      resetActiveBuffer();
+      activeSegmentIndexRef.current = null;
+      activeVoiceSourceRef.current = "idle";
+      statusRef.current = "idle";
+      setStatus("idle");
+      setActiveSegmentIndex(null);
+      setVoiceSource("idle");
+      if (clearNote) {
+        setStatusNote(null);
+      }
+    },
+    [
+      abortActiveRequests,
+      cancelBrowserSpeech,
+      clearTimers,
+      resetActiveBuffer,
+      teardownSourceNode,
+    ]
+  );
+
+  const pauseInternal = useCallback(() => {
+    const currentStatus = statusRef.current;
+    if (currentStatus !== "playing" && currentStatus !== "loading") return;
+
+    runIdRef.current += 1;
+    pendingAutoPlayPageRef.current = null;
+    clearTimers();
+    abortActiveRequests();
+
+    if (
+      currentStatus === "playing" &&
+      !usingBrowserFallbackRef.current &&
+      audioCtxRef.current &&
+      activeBufferRef.current
+    ) {
+      const elapsed = Math.max(
+        0,
+        audioCtxRef.current.currentTime - playbackStartedAtRef.current
+      );
+      pauseOffsetRef.current = Math.min(
+        activeBufferRef.current.duration,
+        pauseOffsetRef.current + elapsed
+      );
+      teardownSourceNode();
+    } else {
+      teardownSourceNode();
+      cancelBrowserSpeech();
+      pauseOffsetRef.current = 0;
+    }
+
+    statusRef.current = "paused";
+    setStatus("paused");
+  }, [abortActiveRequests, cancelBrowserSpeech, clearTimers, teardownSourceNode]);
+
+  const scheduleEndOfPage = useCallback(
+    (runId: number, pageIndex: number, delayMs: number) => {
+      clearTimers();
+      const totalPages = pagesRef.current.length;
+      if (autoTurnRef.current && pageIndex < totalPages - 1) {
+        const targetIndex = pageIndex + 1;
+        autoTurnTimerRef.current = window.setTimeout(() => {
+          autoTurnTimerRef.current = null;
+          if (runId !== runIdRef.current || isMuted()) return;
+          pendingAutoPlayPageRef.current = targetIndex;
+          onAdvancePageRef.current();
+        }, delayMs);
+      } else {
+        stopInternal(false);
+      }
+    },
+    [clearTimers, stopInternal]
+  );
+
+  const prefetchNextSegment = useCallback(
+    (
+      page: PageRecord,
+      segments: StorySegment[],
+      nextIndex: number,
+      signal: AbortSignal
+    ) => {
+      if (nextIndex >= segments.length) return;
+      if (isMuted() || signal.aborted) return;
+      if (Date.now() < geminiCooldownUntilRef.current) return;
+
+      const nextSegment = segments[nextIndex];
+      if (!nextSegment?.text.trim()) return;
+
+      void synthesizeSegmentAudio({
+        bookId: bookIdRef.current,
+        pageId: page.id,
+        segmentIndex: nextIndex,
+        segment: nextSegment,
+        signal,
+      }).catch(() => {
+        // Swallow prefetch errors so active playback is never disrupted.
+      });
+    },
+    []
+  );
+
+  const playBufferFromOffset = useCallback(
+    (params: {
+      runId: number;
+      ctx: AudioContext;
+      buffer: AudioBuffer;
+      page: PageRecord;
+      pageIndex: number;
+      segments: StorySegment[];
+      segmentIndex: number;
+      source: "gemini" | "cache";
+      offsetSeconds: number;
+      signal: AbortSignal;
+    }) => {
+      const {
+        runId,
+        ctx,
+        buffer,
+        page,
+        pageIndex,
+        segments,
+        segmentIndex,
+        source,
+        offsetSeconds,
+        signal,
+      } = params;
+
+      if (runId !== runIdRef.current || signal.aborted || isMuted()) return;
+
+      teardownSourceNode();
+      cancelBrowserSpeech();
+
+      const src = ctx.createBufferSource();
+      const gain = ctx.createGain();
+      src.buffer = buffer;
+      gain.gain.value = 1;
+      src.connect(gain);
+      gain.connect(ctx.destination);
+
+      const safeOffset = Math.max(0, Math.min(offsetSeconds, buffer.duration));
+      audioCtxRef.current = ctx;
+      sourceNodeRef.current = src;
+      gainNodeRef.current = gain;
+      activeBufferRef.current = buffer;
+      activeBufferPageIdRef.current = page.id;
+      activeSegmentIndexRef.current = segmentIndex;
+      activeVoiceSourceRef.current = source;
+      pauseOffsetRef.current = safeOffset;
+      playbackStartedAtRef.current = ctx.currentTime;
+      usingBrowserFallbackRef.current = false;
+
+      if (safeOffset === 0) {
+        const ambientTag = segments[segmentIndex]?.ambientSfxTag;
+        if (ambientTag && ambientTag !== "none") {
+          void playSfx(ambientTag, { volume: 0.16 });
+        }
+      }
+
+      src.onended = () => {
+        if (sourceNodeRef.current === src) {
+          sourceNodeRef.current = null;
+          gainNodeRef.current = null;
+        }
+        try {
+          src.disconnect();
+          gain.disconnect();
+        } catch {
+          // Already disconnected
+        }
+
+        if (runId !== runIdRef.current || isMuted()) return;
+
+        resetActiveBuffer();
+        const nextIdx = segmentIndex + 1;
+        if (nextIdx < segments.length) {
+          startSegmentRef.current?.(pageIndex, nextIdx);
+        } else {
+          scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
+        }
+      };
+
+      statusRef.current = "playing";
+      setStatus("playing");
+      setActiveSegmentIndex(segmentIndex);
+      setVoiceSource(source);
+
+      try {
+        src.start(0, safeOffset);
+      } catch {
+        if (runId === runIdRef.current) {
+          resetActiveBuffer();
+          scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
+        }
+        return;
+      }
+
+      prefetchNextSegment(page, segments, segmentIndex + 1, signal);
+    },
+    [
+      cancelBrowserSpeech,
+      prefetchNextSegment,
+      resetActiveBuffer,
+      scheduleEndOfPage,
+      teardownSourceNode,
+    ]
+  );
+
+  const speakWithBrowserFallback = useCallback(
+    (params: {
+      runId: number;
+      pageIndex: number;
+      segments: StorySegment[];
+      segmentIndex: number;
+      note: string;
+    }) => {
+      const { runId, pageIndex, segments, segmentIndex, note } = params;
+      if (runId !== runIdRef.current || isMuted()) return;
+
+      const segment = segments[segmentIndex];
+      if (!segment?.text.trim()) {
+        scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
+        return;
+      }
+
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        setStatusNote("Audio narration is unavailable in this browser.");
+        stopInternal(false);
+        return;
+      }
+
+      teardownSourceNode();
+      cancelBrowserSpeech();
+      resetActiveBuffer();
+
+      usingBrowserFallbackRef.current = true;
+      activeSegmentIndexRef.current = segmentIndex;
+      activeVoiceSourceRef.current = "browser";
+
+      const utterance = new SpeechSynthesisUtterance(segment.text.trim());
+      const tuning = BROWSER_VOICE_TUNING[segment.mood];
+      utterance.rate = tuning.rate;
+      utterance.pitch = tuning.pitch;
+      const voice = pickBrowserEnglishVoice();
+      if (voice) {
+        utterance.voice = voice;
+      }
+
+      const ambientTag = segment.ambientSfxTag;
+      if (ambientTag && ambientTag !== "none") {
+        void playSfx(ambientTag, { volume: 0.16 });
+      }
+
+      const advance = () => {
+        if (utteranceRef.current === utterance) {
+          utteranceRef.current = null;
+        }
+        if (runId !== runIdRef.current || isMuted()) return;
+        const nextIdx = segmentIndex + 1;
+        if (nextIdx < segments.length) {
+          startSegmentRef.current?.(pageIndex, nextIdx);
+        } else {
+          scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
+        }
+      };
+
+      utterance.onend = advance;
+      utterance.onerror = (event) => {
+        if (event.error === "canceled" || event.error === "interrupted") return;
+        advance();
+      };
+
+      utteranceRef.current = utterance;
+      statusRef.current = "playing";
+      setStatus("playing");
+      setActiveSegmentIndex(segmentIndex);
+      setVoiceSource("browser");
+      setStatusNote(note);
+
+      try {
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        stopInternal(false);
+      }
+    },
+    [
+      cancelBrowserSpeech,
+      resetActiveBuffer,
+      scheduleEndOfPage,
+      stopInternal,
+      teardownSourceNode,
+    ]
+  );
+
+  const startSegment = useCallback(
+    (pageIndex: number, segmentIndex: number) => {
+      if (isMuted()) {
+        setStatusNote("Sound is muted — turn Sound on to listen.");
+        return;
+      }
+
+      const page = pagesRef.current[pageIndex];
+      const segments = getSpeakableSegments(page);
+
+      runIdRef.current += 1;
+      const runId = runIdRef.current;
+      clearTimers();
+      abortActiveRequests();
+      teardownSourceNode();
+      cancelBrowserSpeech();
+      resetActiveBuffer();
+
+      if (!page || segments.length === 0) {
+        activeSegmentIndexRef.current = null;
+        setActiveSegmentIndex(null);
+        if (autoTurnRef.current && pageIndex < pagesRef.current.length - 1) {
+          statusRef.current = "loading";
+          setStatus("loading");
+          setVoiceSource("idle");
+          scheduleEndOfPage(runId, pageIndex, WORDLESS_PAGE_DELAY_MS);
+        } else {
+          stopInternal(false);
+        }
+        return;
+      }
+
+      const clampedIdx = Math.max(0, Math.min(segmentIndex, segments.length - 1));
+      const segment = segments[clampedIdx];
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+
+      activeSegmentIndexRef.current = clampedIdx;
+      statusRef.current = "loading";
+      setStatus("loading");
+      setActiveSegmentIndex(clampedIdx);
+
+      // Unlock Web Audio synchronously before awaiting any async TTS call.
+      const ctxPromise = getUnlockedAudioContext();
+
+      void (async () => {
+        const coolingDown = Date.now() < geminiCooldownUntilRef.current;
+        try {
+          const result = await synthesizeSegmentAudio({
+            bookId: bookIdRef.current,
+            pageId: page.id,
+            segmentIndex: clampedIdx,
+            segment,
+            signal: controller.signal,
+            cacheOnly: coolingDown,
+          });
+
+          if (runId !== runIdRef.current || controller.signal.aborted || isMuted()) {
+            return;
+          }
+
+          if (result.source === "gemini") {
+            geminiFailuresRef.current = 0;
+            geminiCooldownUntilRef.current = 0;
+            setStatusNote(null);
+          } else if (!coolingDown) {
+            setStatusNote(null);
+          }
+
+          const ctx = await ctxPromise;
+          if (!ctx) {
+            throw new TtsSynthesisError(
+              "UNAVAILABLE",
+              "Web Audio API unavailable.",
+              false
+            );
+          }
+          if (ctx.state === "suspended") {
+            try {
+              await ctx.resume();
+            } catch {
+              // Proceed; browser may still allow or throw below
+            }
+          }
+
+          const arrayBuffer = await result.blob.arrayBuffer();
+          const decoded = await ctx.decodeAudioData(arrayBuffer);
+
+          if (runId !== runIdRef.current || controller.signal.aborted || isMuted()) {
+            return;
+          }
+
+          playBufferFromOffset({
+            runId,
+            ctx,
+            buffer: decoded,
+            page,
+            pageIndex,
+            segments,
+            segmentIndex: clampedIdx,
+            source: result.source,
+            offsetSeconds: 0,
+            signal: controller.signal,
+          });
+        } catch (err) {
+          if (
+            runId !== runIdRef.current ||
+            controller.signal.aborted ||
+            isMuted() ||
+            (err instanceof TtsSynthesisError && err.code === "ABORTED")
+          ) {
+            return;
+          }
+
+          if (!coolingDown) {
+            geminiFailuresRef.current += 1;
+            if (geminiFailuresRef.current >= 2) {
+              geminiCooldownUntilRef.current = Date.now() + GEMINI_COOLDOWN_MS;
+            }
+          }
+
+          speakWithBrowserFallback({
+            runId,
+            pageIndex,
+            segments,
+            segmentIndex: clampedIdx,
+            note: getFallbackStatusNote(err, coolingDown),
+          });
+        }
+      })();
+    },
+    [
+      abortActiveRequests,
+      cancelBrowserSpeech,
+      clearTimers,
+      playBufferFromOffset,
+      resetActiveBuffer,
+      scheduleEndOfPage,
+      speakWithBrowserFallback,
+      stopInternal,
+      teardownSourceNode,
+    ]
+  );
+
+  useEffect(() => {
+    startSegmentRef.current = startSegment;
+  }, [startSegment]);
+
+  const togglePlayPause = useCallback(() => {
+    void unlockAudio();
+
+    const currentStatus = statusRef.current;
+    if (currentStatus === "playing" || currentStatus === "loading") {
+      pauseInternal();
+      return;
+    }
+
+    if (isMuted()) {
+      setStatusNote("Sound is muted — turn Sound on to listen.");
+      return;
+    }
+
+    const pageIndex = currentPageIndexRef.current;
+    const page = pagesRef.current[pageIndex];
+    const segments = getSpeakableSegments(page);
+
+    if (
+      currentStatus === "paused" &&
+      page &&
+      !usingBrowserFallbackRef.current &&
+      activeBufferRef.current &&
+      activeBufferPageIdRef.current === page.id &&
+      activeSegmentIndexRef.current !== null &&
+      (activeVoiceSourceRef.current === "gemini" ||
+        activeVoiceSourceRef.current === "cache") &&
+      pauseOffsetRef.current < activeBufferRef.current.duration - 0.05
+    ) {
+      runIdRef.current += 1;
+      const runId = runIdRef.current;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      const resumeOffset = pauseOffsetRef.current;
+      const resumeSegmentIdx = activeSegmentIndexRef.current;
+      const resumeSource = activeVoiceSourceRef.current;
+      const cachedBuffer = activeBufferRef.current;
+
+      const ctxPromise = getUnlockedAudioContext();
+      void ctxPromise.then((ctx) => {
+        if (!ctx || runId !== runIdRef.current || controller.signal.aborted || isMuted()) {
+          return;
+        }
+        playBufferFromOffset({
+          runId,
+          ctx,
+          buffer: cachedBuffer,
+          page,
+          pageIndex,
+          segments,
+          segmentIndex: resumeSegmentIdx,
+          source: resumeSource,
+          offsetSeconds: resumeOffset,
+          signal: controller.signal,
+        });
+      });
+      return;
+    }
+
+    const startIdx =
+      currentStatus === "paused" && activeSegmentIndexRef.current !== null
+        ? activeSegmentIndexRef.current
+        : 0;
+    startSegment(pageIndex, startIdx);
+  }, [pauseInternal, playBufferFromOffset, startSegment]);
+
+  const playFromSegment = useCallback(
+    (segmentIndex: number) => {
+      void unlockAudio();
+      startSegment(currentPageIndexRef.current, segmentIndex);
+    },
+    [startSegment]
+  );
+
+  const stop = useCallback(() => {
+    stopInternal(false);
+  }, [stopInternal]);
+
+  // Resume automatically from segment 0 when auto-turn advances to the target page.
+  useEffect(() => {
+    if (pendingAutoPlayPageRef.current !== currentPageIndex) return;
+    const timer = window.setTimeout(() => {
+      if (pendingAutoPlayPageRef.current !== currentPageIndex) return;
+      pendingAutoPlayPageRef.current = null;
+      if (isMuted()) return;
+      startSegmentRef.current?.(currentPageIndex, 0);
+    }, 60);
+
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [currentPageIndex]);
+
+  // Pause/stop narration cleanly if the user mutes sound while playing or loading.
+  useEffect(() => {
+    return subscribeMuteChange((muted) => {
+      if (
+        muted &&
+        (statusRef.current === "playing" || statusRef.current === "loading")
+      ) {
+        pauseInternal();
+        setStatusNote("Narration paused while sound is muted.");
+      }
+    });
+  }, [pauseInternal]);
+
+  // Cancel all audio, timers, speech, and pending fetches on unmount.
+  useEffect(() => {
+    return () => {
+      runIdRef.current += 1;
+      pendingAutoPlayPageRef.current = null;
+      clearTimers();
+      abortActiveRequests();
+      teardownSourceNode();
+      cancelBrowserSpeech();
+      resetActiveBuffer();
+    };
+  }, [
+    abortActiveRequests,
+    cancelBrowserSpeech,
+    clearTimers,
+    resetActiveBuffer,
+    teardownSourceNode,
+  ]);
+
+  return {
+    status,
+    activeSegmentIndex,
+    voiceSource,
+    autoTurnPages,
+    statusNote,
+    togglePlayPause,
+    playFromSegment,
+    stop,
+    setAutoTurnPages,
+    dismissStatusNote,
+  };
+}

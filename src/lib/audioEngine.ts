@@ -15,6 +15,7 @@ let audioCtx: AudioContext | null = null;
 let noiseBuffer: AudioBuffer | null = null;
 let unlockedOnce = false;
 let mutedState: boolean | null = null;
+const muteListeners = new Set<(muted: boolean) => void>();
 
 const bufferCache = new Map<string, AudioBuffer>();
 const missingUrls = new Set<string>();
@@ -43,12 +44,29 @@ export function isMuted(): boolean {
 
 export function setMuted(muted: boolean): void {
   mutedState = muted;
-  if (typeof window === "undefined") return;
-  try {
-    window.localStorage.setItem(MUTE_STORAGE_KEY, String(muted));
-  } catch {
-    // Ignore storage quota or sandbox errors
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(MUTE_STORAGE_KEY, String(muted));
+    } catch {
+      // Ignore storage quota or sandbox errors
+    }
   }
+  for (const listener of [...muteListeners]) {
+    try {
+      listener(muted);
+    } catch {
+      // Keep notifying remaining listeners
+    }
+  }
+}
+
+export function subscribeMuteChange(
+  listener: (muted: boolean) => void
+): () => void {
+  muteListeners.add(listener);
+  return () => {
+    muteListeners.delete(listener);
+  };
 }
 
 function getOrCreateContext(): AudioContext | null {
@@ -101,6 +119,17 @@ export async function unlockAudio(): Promise<void> {
       // Non-fatal
     }
   }
+}
+
+/**
+ * Returns the shared unlocked AudioContext so narration and SFX stay on the
+ * same iOS Safari audio graph. Returns null only if Web Audio is unavailable.
+ */
+export async function getUnlockedAudioContext(): Promise<AudioContext | null> {
+  const ctx = getOrCreateContext();
+  if (!ctx) return null;
+  await unlockAudio();
+  return getOrCreateContext();
 }
 
 function getNoiseBuffer(ctx: AudioContext): AudioBuffer {

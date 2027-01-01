@@ -11,10 +11,19 @@ import {
   Maximize2,
   Mic,
   Minimize2,
+  Pause,
+  Play,
+  Repeat,
   Sparkles,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
+import {
+  getSpeakableSegments,
+  useStoryNarration,
+  type NarrationVoiceSource,
+} from "../../hooks/useStoryNarration";
 import {
   isMuted,
   playPageFlip,
@@ -44,6 +53,30 @@ interface FlipState {
 
 const SWIPE_THRESHOLD_PX = 55;
 
+function getVoiceSourceBadge(
+  source: NarrationVoiceSource
+): { label: string; className: string } | null {
+  switch (source) {
+    case "gemini":
+      return {
+        label: "Gemini Voice",
+        className: "bg-indigo-50 text-indigo-800 ring-1 ring-indigo-200/80",
+      };
+    case "cache":
+      return {
+        label: "Cached Offline",
+        className: "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200/80",
+      };
+    case "browser":
+      return {
+        label: "Browser Voice",
+        className: "bg-stone-100 text-stone-700 ring-1 ring-stone-200",
+      };
+    default:
+      return null;
+  }
+}
+
 export function StoryPlayerView({
   bookId,
   initialPageIndex = 0,
@@ -72,6 +105,7 @@ export function StoryPlayerView({
   const ambientTimerRef = useRef<number | null>(null);
   const flipSeqRef = useRef(0);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const segmentRefs = useRef<Map<number, HTMLButtonElement>>(new Map());
 
   const handleExit = useCallback(() => {
     if (backTarget === "bookshelf") {
@@ -137,8 +171,8 @@ export function StoryPlayerView({
     };
   }, [canFullscreen]);
 
-  const goToPage = useCallback(
-    (nextIndex: number) => {
+  const performPageFlip = useCallback(
+    (nextIndex: number, options?: { fromAutoTurn?: boolean }) => {
       if (pages.length === 0) return;
       const clamped = Math.max(0, Math.min(pages.length - 1, nextIndex));
       if (clamped === currentIndex) return;
@@ -157,22 +191,72 @@ export function StoryPlayerView({
         ambientTimerRef.current = null;
       }
 
-      const ambientTag = pages[clamped]?.analysis?.segments[0]?.ambientSfxTag;
-      if (ambientTag && ambientTag !== "none") {
-        ambientTimerRef.current = window.setTimeout(() => {
-          ambientTimerRef.current = null;
-          void playSfx(ambientTag, { volume: 0.25 });
-        }, 430);
+      if (!options?.fromAutoTurn) {
+        const ambientTag = pages[clamped]?.analysis?.segments[0]?.ambientSfxTag;
+        if (ambientTag && ambientTag !== "none") {
+          ambientTimerRef.current = window.setTimeout(() => {
+            ambientTimerRef.current = null;
+            void playSfx(ambientTag, { volume: 0.25 });
+          }, 430);
+        }
       }
     },
     [currentIndex, pages]
   );
 
+  const handleAutoAdvancePage = useCallback(() => {
+    performPageFlip(currentIndex + 1, { fromAutoTurn: true });
+  }, [currentIndex, performPageFlip]);
+
+  const narration = useStoryNarration({
+    bookId,
+    pages,
+    currentPageIndex: currentIndex,
+    onAdvancePage: handleAutoAdvancePage,
+  });
+
+  const goToPage = useCallback(
+    (nextIndex: number) => {
+      if (pages.length === 0) return;
+      const clamped = Math.max(0, Math.min(pages.length - 1, nextIndex));
+      if (clamped === currentIndex) return;
+      narration.stop();
+      performPageFlip(clamped, { fromAutoTurn: false });
+    },
+    [currentIndex, narration, pages.length, performPageFlip]
+  );
+
+  const handleToggleReadAloud = useCallback(() => {
+    if (narration.status === "idle" || narration.status === "paused") {
+      setCaptionExpanded(true);
+    }
+    narration.togglePlayPause();
+  }, [narration]);
+
+  useEffect(() => {
+    if (
+      !captionExpanded ||
+      narration.activeSegmentIndex === null ||
+      narration.status === "idle"
+    ) {
+      return;
+    }
+    const el = segmentRefs.current.get(narration.activeSegmentIndex);
+    el?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }, [captionExpanded, narration.activeSegmentIndex, narration.status]);
+
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target?.isContentEditable
+      ) {
+        return;
+      }
 
       if (e.key === "ArrowRight") {
         e.preventDefault();
@@ -180,6 +264,10 @@ export function StoryPlayerView({
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         goToPage(currentIndex - 1);
+      } else if (e.key === " " || e.code === "Space") {
+        if (tag === "BUTTON" || tag === "A") return;
+        e.preventDefault();
+        handleToggleReadAloud();
       } else if (e.key === "Escape") {
         if (document.fullscreenElement) {
           return;
@@ -193,7 +281,7 @@ export function StoryPlayerView({
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [currentIndex, goToPage, handleExit]);
+  }, [currentIndex, goToPage, handleExit, handleToggleReadAloud]);
 
   function handleToggleMute() {
     const nextMuted = !muted;
@@ -202,6 +290,7 @@ export function StoryPlayerView({
     if (!nextMuted) {
       void unlockAudio();
       void playSfx("ambient_sparkle", { volume: 0.3 });
+      narration.dismissStatusNote();
     } else if (ambientTimerRef.current !== null) {
       window.clearTimeout(ambientTimerRef.current);
       ambientTimerRef.current = null;
@@ -292,8 +381,7 @@ export function StoryPlayerView({
   }
 
   const activePage = pages[currentIndex];
-  const segments = activePage.analysis?.segments ?? [];
-  const visualSummary = activePage.analysis?.visualSummary ?? "";
+  const speakableSegments = getSpeakableSegments(activePage);
   const isFirst = currentIndex === 0;
   const isLast = currentIndex === pages.length - 1;
   const flipClass =
@@ -302,6 +390,9 @@ export function StoryPlayerView({
       : flipState?.direction === "prev"
         ? "story-flip-prev"
         : "";
+  const voiceBadge = getVoiceSourceBadge(narration.voiceSource);
+  const showVoiceBadge =
+    narration.status !== "idle" && voiceBadge !== null;
 
   return (
     <div
@@ -487,31 +578,81 @@ export function StoryPlayerView({
       >
         <div className="overflow-hidden rounded-3xl border border-[#E2D5C0] bg-[#FFFDF9]/95 shadow-lg backdrop-blur-md">
           <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5">
-            <button
-              type="button"
-              onClick={() => setCaptionExpanded((v) => !v)}
-              aria-expanded={captionExpanded}
-              className="story-touch-target inline-flex items-center gap-2 text-xs font-extrabold tracking-wide text-[#4A3F35] uppercase hover:text-amber-800"
-            >
-              <span>Story Text</span>
-              {captionExpanded ? (
-                <ChevronDown className="h-4 w-4 text-[#8C7B66]" />
-              ) : (
-                <ChevronUp className="h-4 w-4 text-[#8C7B66]" />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setCaptionExpanded((v) => !v)}
+                aria-expanded={captionExpanded}
+                className="story-touch-target inline-flex items-center gap-1.5 text-xs font-extrabold tracking-wide text-[#4A3F35] uppercase hover:text-amber-800"
+              >
+                <span>Story Text</span>
+                {captionExpanded ? (
+                  <ChevronDown className="h-4 w-4 text-[#8C7B66]" />
+                ) : (
+                  <ChevronUp className="h-4 w-4 text-[#8C7B66]" />
+                )}
+              </button>
+
+              {showVoiceBadge && (
+                <span
+                  className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-bold tracking-wide ${voiceBadge.className}`}
+                >
+                  <Sparkles className="h-2.5 w-2.5" />
+                  <span>{voiceBadge.label}</span>
+                </span>
               )}
-            </button>
+            </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
               <button
                 type="button"
-                disabled
-                className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-full bg-[#F2EBE0] px-3 py-1 text-[11px] font-semibold text-[#7A6B5B]"
+                onClick={() => narration.setAutoTurnPages(!narration.autoTurnPages)}
+                aria-pressed={narration.autoTurnPages}
+                className={`story-touch-target inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold transition ${
+                  narration.autoTurnPages
+                    ? "bg-amber-100/90 text-amber-900 hover:bg-amber-200/80"
+                    : "bg-[#F2EBE0] text-[#7A6B5B] hover:bg-[#E7DCC9]"
+                }`}
               >
-                <Headphones className="h-3.5 w-3.5" />
-                <span>Read Aloud</span>
-                <span className="rounded-full bg-white/85 px-1.5 py-0.5 text-[9px] font-bold tracking-wide text-amber-800 uppercase">
-                  Day 4
-                </span>
+                <Repeat className="h-3 w-3" />
+                <span>Auto-turn: {narration.autoTurnPages ? "On" : "Off"}</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleReadAloud}
+                aria-pressed={
+                  narration.status === "playing" || narration.status === "loading"
+                }
+                className={`story-touch-target inline-flex items-center gap-1.5 rounded-full px-3.5 py-1 text-[11px] font-bold shadow-xs transition ${
+                  narration.status === "playing"
+                    ? "bg-indigo-600 text-white hover:bg-indigo-700"
+                    : narration.status === "loading"
+                      ? "bg-amber-500 text-white hover:bg-amber-600"
+                      : "bg-amber-600 text-white hover:bg-amber-700"
+                }`}
+              >
+                {narration.status === "loading" ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    <span>Loading...</span>
+                  </>
+                ) : narration.status === "playing" ? (
+                  <>
+                    <Pause className="h-3.5 w-3.5" />
+                    <span>Pause</span>
+                  </>
+                ) : narration.status === "paused" ? (
+                  <>
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    <span>Resume</span>
+                  </>
+                ) : (
+                  <>
+                    <Headphones className="h-3.5 w-3.5" />
+                    <span>Read Aloud</span>
+                  </>
+                )}
               </button>
 
               <button
@@ -528,29 +669,103 @@ export function StoryPlayerView({
             </div>
           </div>
 
+          {narration.statusNote && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center justify-between gap-2 border-t border-amber-200/70 bg-amber-50/85 px-4 py-1.5 text-[11px] font-medium text-amber-900"
+            >
+              <span>{narration.statusNote}</span>
+              <button
+                type="button"
+                onClick={narration.dismissStatusNote}
+                aria-label="Dismiss narration notice"
+                className="rounded-full p-0.5 text-amber-700 transition hover:bg-amber-200/60"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {captionExpanded && (
-            <div className="max-h-36 space-y-2 overflow-y-auto border-t border-[#EFE7D9] px-4 py-3 text-sm leading-relaxed">
-              {segments.length > 0 ? (
-                segments.map((seg, idx) => (
-                  <p key={idx} className="text-[#2B241E]">
-                    {seg.speakerRole === "character" && (
-                      <span className="mr-2 inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 align-middle text-[11px] font-bold text-amber-900">
-                        {seg.speakerName || "Character"}
-                      </span>
-                    )}
-                    <span
-                      className={
-                        seg.speakerRole === "character" ? "font-medium" : ""
-                      }
+            <div className="max-h-40 space-y-1.5 overflow-y-auto border-t border-[#EFE7D9] px-3 py-2.5 text-sm leading-relaxed">
+              {speakableSegments.length > 0 ? (
+                speakableSegments.map((seg, idx) => {
+                  const isActive =
+                    narration.status !== "idle" &&
+                    narration.activeSegmentIndex === idx;
+                  const isSpeaking = isActive && narration.status === "playing";
+                  const isLoadingSeg = isActive && narration.status === "loading";
+
+                  return (
+                    <button
+                      key={`${activePage.id}-seg-${idx}`}
+                      ref={(el) => {
+                        if (el) {
+                          segmentRefs.current.set(idx, el);
+                        } else {
+                          segmentRefs.current.delete(idx);
+                        }
+                      }}
+                      type="button"
+                      onClick={() => {
+                        setCaptionExpanded(true);
+                        narration.playFromSegment(idx);
+                      }}
+                      aria-current={isActive ? "true" : undefined}
+                      className={`story-touch-target flex w-full items-start gap-2 rounded-2xl border px-3 py-2 text-left transition ${
+                        isActive
+                          ? "border-amber-400 bg-amber-50/90 text-[#2B241E] shadow-xs ring-1 ring-amber-300/60"
+                          : "border-transparent text-[#2B241E] hover:border-[#E7DCC9] hover:bg-[#FAF6EF]"
+                      }`}
                     >
-                      {seg.text}
-                    </span>
-                  </p>
-                ))
-              ) : visualSummary ? (
-                <p className="italic text-[#5E5042]">{visualSummary}</p>
+                      <span
+                        aria-hidden="true"
+                        className="mt-1 flex h-4 w-4 shrink-0 items-end justify-center gap-0.5"
+                      >
+                        {isLoadingSeg ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-600" />
+                        ) : isSpeaking ? (
+                          <>
+                            <span
+                              className="story-eq-bar h-3 w-0.5 rounded-full bg-indigo-500"
+                              style={{ animationDelay: "0ms" }}
+                            />
+                            <span
+                              className="story-eq-bar h-3.5 w-0.5 rounded-full bg-amber-500"
+                              style={{ animationDelay: "180ms" }}
+                            />
+                            <span
+                              className="story-eq-bar h-2.5 w-0.5 rounded-full bg-indigo-500"
+                              style={{ animationDelay: "340ms" }}
+                            />
+                          </>
+                        ) : isActive ? (
+                          <Pause className="h-3.5 w-3.5 text-amber-700" />
+                        ) : (
+                          <Play className="h-3 w-3 text-[#B5A58E]" />
+                        )}
+                      </span>
+
+                      <span className="min-w-0 flex-1">
+                        {seg.speakerRole === "character" && (
+                          <span className="mr-2 inline-flex items-center rounded-full bg-amber-100 px-2 py-0.5 align-middle text-[11px] font-bold text-amber-900">
+                            {seg.speakerName || "Character"}
+                          </span>
+                        )}
+                        <span
+                          className={
+                            seg.speakerRole === "character" ? "font-medium" : ""
+                          }
+                        >
+                          {seg.text}
+                        </span>
+                      </span>
+                    </button>
+                  );
+                })
               ) : (
-                <p className="italic text-[#8C7B66]">
+                <p className="px-2 py-1 italic text-[#8C7B66]">
                   Tap the picture to discover interactive surprises on this page.
                 </p>
               )}
