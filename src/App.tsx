@@ -3,14 +3,61 @@ import { useState } from "react";
 import { BookHeart, HardDrive } from "lucide-react";
 import { BookReviewView } from "./components/BookReviewView";
 import { BookshelfView } from "./components/BookshelfView";
+import { StoryPlayerView } from "./components/player/StoryPlayerView";
+
+type AppView = "bookshelf" | "review" | "player";
 
 export default function App() {
-  const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
+  const [view, setView] = useState<AppView>("bookshelf");
+  const [activeBookId, setActiveBookId] = useState<string | null>(null);
+  const [playerStartPageIndex, setPlayerStartPageIndex] = useState(0);
+  const [playerReturnView, setPlayerReturnView] = useState<"bookshelf" | "review">("review");
   const [refreshToken, setRefreshToken] = useState(0);
 
   function handleBackToShelf() {
-    setSelectedBookId(null);
+    setView("bookshelf");
+    setActiveBookId(null);
+    setPlayerStartPageIndex(0);
     setRefreshToken((n) => n + 1);
+  }
+
+  function handleOpenBook(bookId: string) {
+    setActiveBookId(bookId);
+    setView("review");
+  }
+
+  function handlePlayFromShelf(bookId: string) {
+    setActiveBookId(bookId);
+    setPlayerStartPageIndex(0);
+    setPlayerReturnView("bookshelf");
+    setView("player");
+  }
+
+  function handlePlayFromReview(pageIndex: number) {
+    if (!activeBookId) return;
+    setPlayerStartPageIndex(Math.max(0, pageIndex));
+    setPlayerReturnView("review");
+    setView("player");
+  }
+
+  function handleExitPlayerToReview() {
+    if (!activeBookId) {
+      handleBackToShelf();
+      return;
+    }
+    setView("review");
+  }
+
+  if (view === "player" && activeBookId) {
+    return (
+      <StoryPlayerView
+        bookId={activeBookId}
+        initialPageIndex={playerStartPageIndex}
+        backTarget={playerReturnView}
+        onExitToReview={handleExitPlayerToReview}
+        onExitToBookshelf={handleBackToShelf}
+      />
+    );
   }
 
   return (
@@ -44,11 +91,16 @@ export default function App() {
       </nav>
 
       <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
-        {selectedBookId ? (
-          <BookReviewView bookId={selectedBookId} onBack={handleBackToShelf} />
+        {view === "review" && activeBookId ? (
+          <BookReviewView
+            bookId={activeBookId}
+            onBack={handleBackToShelf}
+            onPlayStory={handlePlayFromReview}
+          />
         ) : (
           <BookshelfView
-            onOpenBook={(bookId) => setSelectedBookId(bookId)}
+            onOpenBook={handleOpenBook}
+            onPlayBook={handlePlayFromShelf}
             refreshToken={refreshToken}
           />
         )}

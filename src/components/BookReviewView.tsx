@@ -34,6 +34,7 @@ import { BlobImage } from "./BlobImage";
 interface BookReviewViewProps {
   bookId: string;
   onBack: () => void;
+  onPlayStory: (pageIndex: number) => void;
 }
 
 const NOTE_LABELS: Record<
@@ -55,7 +56,7 @@ const MOOD_COLORS: Record<string, string> = {
   gentle: "bg-rose-50 text-rose-800 border-rose-200",
 };
 
-export function BookReviewView({ bookId, onBack }: BookReviewViewProps) {
+export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewProps) {
   const [book, setBook] = useState<BookRecord | null>(null);
   const [pages, setPages] = useState<PageRecord[]>([]);
   const [activePageId, setActivePageId] = useState<string | null>(null);
@@ -375,14 +376,12 @@ export function BookReviewView({ bookId, onBack }: BookReviewViewProps) {
 
             <button
               type="button"
-              disabled
-              className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-full bg-[#EFE8DC] px-4 py-2 text-xs font-semibold text-[#7A6B5B]"
+              onClick={() => onPlayStory(Math.max(0, activeIndex))}
+              disabled={pages.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-full bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-sm transition hover:bg-amber-700 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <Play className="h-3.5 w-3.5" />
+              <Play className="h-3.5 w-3.5 fill-current" />
               <span>Play Story</span>
-              <span className="rounded-full bg-white/80 px-1.5 py-0.5 text-[10px] font-bold uppercase tracking-wide text-amber-800">
-                Day 3
-              </span>
             </button>
           </div>
         </div>

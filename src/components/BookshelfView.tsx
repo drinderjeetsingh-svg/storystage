@@ -4,6 +4,7 @@ import {
   BookOpen,
   HardDrive,
   Library,
+  Play,
   Plus,
   Sparkles,
   Trash2,
@@ -25,10 +26,15 @@ interface BookshelfItem {
 
 interface BookshelfViewProps {
   onOpenBook: (bookId: string) => void;
+  onPlayBook: (bookId: string) => void;
   refreshToken: number;
 }
 
-export function BookshelfView({ onOpenBook, refreshToken }: BookshelfViewProps) {
+export function BookshelfView({
+  onOpenBook,
+  onPlayBook,
+  refreshToken,
+}: BookshelfViewProps) {
   const [items, setItems] = useState<BookshelfItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -243,11 +249,20 @@ export function BookshelfView({ onOpenBook, refreshToken }: BookshelfViewProps) 
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
-                          onClick={() => onOpenBook(book.id)}
-                          className="inline-flex flex-1 items-center justify-center gap-2 rounded-full bg-amber-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-amber-700"
+                          onClick={() => onPlayBook(book.id)}
+                          disabled={pageCount === 0}
+                          className="inline-flex flex-1 items-center justify-center gap-1.5 rounded-full bg-amber-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-amber-700 disabled:opacity-50"
                         >
-                          <BookOpen className="h-4 w-4" />
-                          <span>Open</span>
+                          <Play className="h-4 w-4 fill-current" />
+                          <span>Play</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onOpenBook(book.id)}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-full border border-[#D8CAB3] bg-white px-3.5 py-2 text-sm font-semibold text-[#3C3228] transition hover:bg-[#FAF6EF]"
+                        >
+                          <BookOpen className="h-4 w-4 text-amber-700" />
+                          <span>Review</span>
                         </button>
                         <button
                           type="button"

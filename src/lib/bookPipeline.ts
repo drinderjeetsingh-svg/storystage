@@ -14,7 +14,6 @@ import {
   runStageBOrderPages,
 } from "./geminiStages";
 import { compressImageForGemini, rotateImageBlob, type PreparedImage } from "./mediaPrep";
-import { renderPdfToPreparedPages } from "./pdfImport";
 import type { BookOrderResult, PageAnalysisResult } from "./schemas";
 
 export interface ImportProgress {
@@ -196,6 +195,7 @@ export async function importAndProcessBook(
       message: `Opening "${selectedPdf.name}"...`,
     });
 
+    const { renderPdfToPreparedPages } = await import("./pdfImport");
     const pdfResult = await renderPdfToPreparedPages(
       selectedPdf,
       MAX_PAGES_PER_BOOK,
