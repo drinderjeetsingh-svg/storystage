@@ -7,19 +7,21 @@ export type KokoroProgressListener = (percent: number) => void;
 
 export const KOKORO_MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
 export const KOKORO_NARRATOR_VOICE: KokoroVoiceId = "af_heart";
-export const KOKORO_CHARACTER_VOICES: readonly KokoroVoiceId[] = [
-  "af_bella",
-  "bf_emma",
-  "am_michael",
-  "af_sarah",
-];
+const KOKORO_CHARACTER_VOICES: {
+  feminine: readonly KokoroVoiceId[];
+  masculine: readonly KokoroVoiceId[];
+} = {
+  feminine: ["af_bella", "bf_emma", "af_sarah"],
+  masculine: ["am_michael"],
+};
 
 const ALLOWED_VOICES = new Set<KokoroVoiceId>([
   KOKORO_NARRATOR_VOICE,
-  ...KOKORO_CHARACTER_VOICES,
+  ...KOKORO_CHARACTER_VOICES.feminine,
+  ...KOKORO_CHARACTER_VOICES.masculine,
 ]);
 
-const DEFAULT_STORY_SPEED = 0.94;
+const DEFAULT_STORY_SPEED = 1;
 // A worker killed for using too much memory may never answer.
 const GENERATE_TIMEOUT_MS = 120_000;
 
@@ -48,14 +50,28 @@ function fnv1aHashUint(input: string): number {
   return hash >>> 0;
 }
 
+/** Keeps only voices that suit a title in the name, such as Mrs. or Grandpa. */
+export function voicesSuitingName<T>(
+  name: string,
+  voices: { feminine: readonly T[]; masculine: readonly T[] }
+): readonly T[] {
+  if (/\b(mrs|ms|miss|mother|mama|mum|mummy|mom|mommy|grandma|granny|aunt|auntie|queen|princess|sister|girl|hen)\b/i.test(name)) {
+    return voices.feminine;
+  }
+  if (/\b(mr|father|papa|dad|daddy|grandpa|uncle|king|prince|brother|boy)\b/i.test(name)) {
+    return voices.masculine;
+  }
+  return [...voices.feminine, ...voices.masculine];
+}
+
 export function resolveKokoroVoice(segment: {
   speakerRole: "narrator" | "character";
   speakerName: string;
 }): KokoroVoiceId {
   if (segment.speakerRole === "narrator") return KOKORO_NARRATOR_VOICE;
   const normalized = segment.speakerName.trim().toLowerCase() || "character";
-  const idx = fnv1aHashUint(normalized) % KOKORO_CHARACTER_VOICES.length;
-  return KOKORO_CHARACTER_VOICES[idx];
+  const voices = voicesSuitingName(normalized, KOKORO_CHARACTER_VOICES);
+  return voices[fnv1aHashUint(normalized) % voices.length];
 }
 
 function normalizeVoiceId(voice?: string): KokoroVoiceId {

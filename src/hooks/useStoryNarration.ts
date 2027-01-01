@@ -12,13 +12,14 @@ import {
 } from "../lib/audioEngine";
 import type { PageRecord } from "../lib/db";
 import { isKokoroLoaded, preloadKokoro } from "../lib/kokoroTts";
+import { PageAudioQueue, type PreparedPage } from "../lib/pageAudioQueue";
 import {
   getVoiceEnginePreference,
   setVoiceEnginePreference,
+  isGeminiDailyLimitReached,
   isGeminiTtsCoolingDown,
   recordGeminiTtsFailure,
   recordGeminiTtsSuccess,
-  synthesizeSegmentAudio,
   TtsSynthesisError,
   type StorySegment,
   type VoiceEngine,
@@ -55,6 +56,13 @@ export interface UseStoryNarrationResult extends NarrationState {
 
 const AUTO_TURN_DELAY_MS = 650;
 const WORDLESS_PAGE_DELAY_MS = 1500;
+// Long enough that flicking through a book does not load every page.
+const PAGE_OPEN_LOAD_DELAY_MS = 1000;
+// A page is turned anyway once the next one has kept it waiting this long.
+const NEXT_PAGE_WAIT_LIMIT_MS = 20_000;
+// Gemini requests have no time limit of their own.
+const GEMINI_PAGE_WAIT_LIMIT_MS = 45_000;
+const LINE_CHECK_INTERVAL_MS = 60;
 
 const BROWSER_VOICE_TUNING: Record<
   StorySegment["mood"],
@@ -106,6 +114,38 @@ export function getSpeakableSegments(
   return [];
 }
 
+function pageAudioKey(engine: VoiceEngine, page: PageRecord): string {
+  return `${engine}:${page.id}`;
+}
+
+/** The next page with something to say, skipping wordless pictures. */
+function findNextSpokenPage(
+  pages: PageRecord[],
+  pageIndex: number
+): PageRecord | undefined {
+  return pages
+    .slice(pageIndex + 1)
+    .find((page) => getSpeakableSegments(page).some((line) => line.text.trim()));
+}
+
+function findLineAt(page: PreparedPage, seconds: number): number {
+  let current = page.cues[0].segmentIndex;
+  for (const cue of page.cues) {
+    if (cue.start > seconds) break;
+    current = cue.segmentIndex;
+  }
+  return current;
+}
+
+function withTimeLimit<T>(work: Promise<T>, limitMs: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new TtsSynthesisError("UNAVAILABLE", "The voice took too long.", false));
+    }, limitMs);
+    work.then(resolve, reject).finally(() => window.clearTimeout(timer));
+  });
+}
+
 function pickBrowserEnglishVoice(): SpeechSynthesisVoice | null {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) {
     return null;
@@ -143,6 +183,9 @@ function getFallbackStatusNote(
   }
   if (err instanceof TtsSynthesisError && err.code === "APP_CHECK") {
     return `Using browser voice. ${err.message}`;
+  }
+  if (isGeminiDailyLimitReached()) {
+    return "Using browser voice (today's Gemini voice limit is used up).";
   }
   if (coolingDown) {
     return "Using browser voice while Gemini voice cools down.";
@@ -190,23 +233,24 @@ export function useStoryNarration({
   const onAdvancePageRef = useRef(onAdvancePage);
 
   const runIdRef = useRef(0);
-  const abortControllerRef = useRef<AbortController | null>(null);
-  const prefetchRef = useRef<{ key: string; controller: AbortController } | null>(
-    null
-  );
+  const [pageAudio] = useState(() => new PageAudioQueue());
+  // Set by a rate limit, until Gemini next makes a page successfully.
+  const preloadPausedRef = useRef(false);
   const autoTurnTimerRef = useRef<number | null>(null);
   const pendingAutoPlayPageRef = useRef<number | null>(null);
   // Set once a page has been read to the end and only the page turn remains.
   const finishedPageRef = useRef<number | null>(null);
-  const startSegmentRef = useRef<
+  const startPageRef = useRef<
     ((pageIndex: number, segmentIndex: number) => void) | null
   >(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
   const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
-  const activeBufferRef = useRef<AudioBuffer | null>(null);
-  const activeBufferPageIdRef = useRef<string | null>(null);
+  const activePageRef = useRef<{ pageId: string; audio: PreparedPage } | null>(
+    null
+  );
+  const lineTimerRef = useRef<number | null>(null);
   const activeSegmentIndexRef = useRef<number | null>(null);
   const activeVoiceSourceRef = useRef<NarrationVoiceSource>("idle");
   const playbackStartedAtRef = useRef(0);
@@ -247,6 +291,10 @@ export function useStoryNarration({
     const gain = gainNodeRef.current;
     sourceNodeRef.current = null;
     gainNodeRef.current = null;
+    if (lineTimerRef.current !== null) {
+      window.clearInterval(lineTimerRef.current);
+      lineTimerRef.current = null;
+    }
     if (src) {
       src.onended = null;
       try {
@@ -293,22 +341,8 @@ export function useStoryNarration({
     }
   }, [clearSpeechTimer]);
 
-  // keepPrefetchKey spares a prefetch of the sentence that is about to play.
-  const abortActiveRequests = useCallback((keepPrefetchKey?: string) => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-      abortControllerRef.current = null;
-    }
-    const prefetch = prefetchRef.current;
-    if (prefetch && prefetch.key !== keepPrefetchKey) {
-      prefetch.controller.abort();
-      prefetchRef.current = null;
-    }
-  }, []);
-
-  const resetActiveBuffer = useCallback(() => {
-    activeBufferRef.current = null;
-    activeBufferPageIdRef.current = null;
+  const resetActivePage = useCallback(() => {
+    activePageRef.current = null;
     pauseOffsetRef.current = 0;
     playbackStartedAtRef.current = 0;
     usingBrowserFallbackRef.current = false;
@@ -320,10 +354,9 @@ export function useStoryNarration({
       pendingAutoPlayPageRef.current = null;
       finishedPageRef.current = null;
       clearTimers();
-      abortActiveRequests();
       teardownSourceNode();
       cancelBrowserSpeech();
-      resetActiveBuffer();
+      resetActivePage();
       activeSegmentIndexRef.current = null;
       activeVoiceSourceRef.current = "idle";
       statusRef.current = "idle";
@@ -335,10 +368,9 @@ export function useStoryNarration({
       }
     },
     [
-      abortActiveRequests,
       cancelBrowserSpeech,
       clearTimers,
-      resetActiveBuffer,
+      resetActivePage,
       teardownSourceNode,
     ]
   );
@@ -350,20 +382,19 @@ export function useStoryNarration({
     runIdRef.current += 1;
     pendingAutoPlayPageRef.current = null;
     clearTimers();
-    abortActiveRequests();
 
     if (
       currentStatus === "playing" &&
       !usingBrowserFallbackRef.current &&
       audioCtxRef.current &&
-      activeBufferRef.current
+      activePageRef.current
     ) {
       const elapsed = Math.max(
         0,
         audioCtxRef.current.currentTime - playbackStartedAtRef.current
       );
       pauseOffsetRef.current = Math.min(
-        activeBufferRef.current.duration,
+        activePageRef.current.audio.buffer.duration,
         pauseOffsetRef.current + elapsed
       );
       teardownSourceNode();
@@ -375,177 +406,210 @@ export function useStoryNarration({
 
     statusRef.current = "paused";
     setStatus("paused");
-  }, [abortActiveRequests, cancelBrowserSpeech, clearTimers, teardownSourceNode]);
+  }, [cancelBrowserSpeech, clearTimers, teardownSourceNode]);
+
+  const loadPage = useCallback(
+    (page: PageRecord, cacheOnly = false): Promise<PreparedPage> => {
+      const engine = voiceEngineRef.current;
+      return pageAudio.load(pageAudioKey(engine, page), {
+        bookId: bookIdRef.current,
+        pageId: page.id,
+        segments: getSpeakableSegments(page),
+        engine,
+        cacheOnly,
+        onLocalProgress: (percent) => {
+          if (voiceEngineRef.current !== "kokoro") return;
+          setLocalVoiceProgress(percent >= 100 ? null : percent);
+        },
+      });
+    },
+    [pageAudio]
+  );
+
+  /** Loads a page ahead of time, unless the voice cannot be used right now. */
+  const preloadPage = useCallback(
+    (page: PageRecord): Promise<PreparedPage> | null => {
+      if (isMuted()) return null;
+      if (!getSpeakableSegments(page).some((line) => line.text.trim())) return null;
+      if (voiceEngineRef.current === "gemini" && isGeminiTtsCoolingDown()) {
+        return null;
+      }
+      if (voiceEngineRef.current === "gemini" && preloadPausedRef.current) {
+        return null;
+      }
+      const loading = loadPage(page);
+      loading.catch((err) => {
+        // Save what quota is left for the page being read.
+        if (err instanceof TtsSynthesisError && err.code === "RATE_LIMITED") {
+          preloadPausedRef.current = true;
+        }
+      });
+      return loading;
+    },
+    [loadPage]
+  );
+
+  const preloadNextPage = useCallback(
+    (pageIndex: number) => {
+      const next = findNextSpokenPage(pagesRef.current, pageIndex);
+      // A failed preload is tried again when the page is reached.
+      if (next) preloadPage(next)?.catch(() => {});
+    },
+    [preloadPage]
+  );
+
+  const retainNearbyPages = useCallback(
+    (pageIndex: number) => {
+      const nearby = [
+        pagesRef.current[pageIndex],
+        findNextSpokenPage(pagesRef.current, pageIndex),
+      ];
+      pageAudio.retain(
+        nearby.flatMap((page) =>
+          page ? [pageAudioKey(voiceEngineRef.current, page)] : []
+        )
+      );
+    },
+    [pageAudio]
+  );
 
   const scheduleEndOfPage = useCallback(
     (runId: number, pageIndex: number, delayMs: number) => {
       clearTimers();
       finishedPageRef.current = pageIndex;
-      const totalPages = pagesRef.current.length;
-      if (autoTurnRef.current && pageIndex < totalPages - 1) {
-        const targetIndex = pageIndex + 1;
-        autoTurnTimerRef.current = window.setTimeout(() => {
-          autoTurnTimerRef.current = null;
-          if (runId !== runIdRef.current || isMuted()) return;
-          pendingAutoPlayPageRef.current = targetIndex;
-          onAdvancePageRef.current();
-        }, delayMs);
-      } else {
+      const targetIndex = pageIndex + 1;
+      if (!autoTurnRef.current || targetIndex >= pagesRef.current.length) {
         stopInternal(false);
-      }
-    },
-    [clearTimers, stopInternal]
-  );
-
-  const prefetchNextSegment = useCallback(
-    (
-      page: PageRecord,
-      segments: StorySegment[],
-      nextIndex: number,
-      signal: AbortSignal
-    ) => {
-      // Its own controller: starting the next sentence must not cancel it.
-      if (nextIndex >= segments.length) return;
-      if (isMuted() || signal.aborted) return;
-
-      const engine = voiceEngineRef.current;
-      if (engine === "gemini" && isGeminiTtsCoolingDown()) {
-        return;
-      }
-      if (engine === "kokoro" && !isKokoroLoaded()) {
         return;
       }
 
-      const nextSegment = segments[nextIndex];
-      if (!nextSegment?.text.trim()) return;
+      const turnPage = () => {
+        if (runId !== runIdRef.current || isMuted()) return;
+        if (!autoTurnRef.current) {
+          stopInternal(false);
+          return;
+        }
+        pendingAutoPlayPageRef.current = targetIndex;
+        // Otherwise this page's last line lights up on the new page.
+        setActiveSegmentIndex(null);
+        onAdvancePageRef.current();
+      };
 
-      const key = `${engine}:${page.id}:${nextIndex}`;
-      const previous = prefetchRef.current;
-      if (previous && previous.key !== key) previous.controller.abort();
-      const controller =
-        previous?.key === key ? previous.controller : new AbortController();
-      prefetchRef.current = { key, controller };
+      autoTurnTimerRef.current = window.setTimeout(() => {
+        autoTurnTimerRef.current = null;
+        if (runId !== runIdRef.current || isMuted()) return;
 
-      void synthesizeSegmentAudio({
-        bookId: bookIdRef.current,
-        pageId: page.id,
-        segmentIndex: nextIndex,
-        segment: nextSegment,
-        signal: controller.signal,
-        engine,
-      }).catch(() => {
-        // Swallow prefetch errors so active playback is never disrupted.
-      });
+        // Stay on this picture, which can still be played with, until the next
+        // page can be read straight away.
+        const key = pageAudioKey(
+          voiceEngineRef.current,
+          pagesRef.current[targetIndex]
+        );
+        const loading = pageAudio.isReady(key) ? undefined : pageAudio.pending(key);
+        if (!loading) {
+          turnPage();
+          return;
+        }
+        statusRef.current = "loading";
+        setStatus("loading");
+        setActiveSegmentIndex(null);
+        withTimeLimit(loading, NEXT_PAGE_WAIT_LIMIT_MS).then(turnPage, turnPage);
+      }, delayMs);
     },
-    []
+    [clearTimers, pageAudio, stopInternal]
   );
 
-  const playBufferFromOffset = useCallback(
+  const playPage = useCallback(
     (params: {
       runId: number;
       ctx: AudioContext;
-      buffer: AudioBuffer;
+      audio: PreparedPage;
       page: PageRecord;
       pageIndex: number;
       segments: StorySegment[];
-      segmentIndex: number;
-      source: "gemini" | "kokoro" | "cache";
+      source: NarrationVoiceSource;
       offsetSeconds: number;
-      signal: AbortSignal;
     }) => {
-      const {
-        runId,
-        ctx,
-        buffer,
-        page,
-        pageIndex,
-        segments,
-        segmentIndex,
-        source,
-        offsetSeconds,
-        signal,
-      } = params;
-
-      if (runId !== runIdRef.current || signal.aborted || isMuted()) return;
+      const { runId, ctx, audio, page, pageIndex, segments, source } = params;
+      if (runId !== runIdRef.current || isMuted()) return;
 
       teardownSourceNode();
       cancelBrowserSpeech();
 
       const src = ctx.createBufferSource();
       const gain = ctx.createGain();
-      src.buffer = buffer;
+      src.buffer = audio.buffer;
       gain.gain.value = 1;
       src.connect(gain);
       gain.connect(ctx.destination);
 
-      const safeOffset = Math.max(0, Math.min(offsetSeconds, buffer.duration));
+      const offset = Math.max(
+        0,
+        Math.min(params.offsetSeconds, audio.buffer.duration)
+      );
+      const startedAt = ctx.currentTime;
       audioCtxRef.current = ctx;
       sourceNodeRef.current = src;
       gainNodeRef.current = gain;
-      activeBufferRef.current = buffer;
-      activeBufferPageIdRef.current = page.id;
-      activeSegmentIndexRef.current = segmentIndex;
+      activePageRef.current = { pageId: page.id, audio };
       activeVoiceSourceRef.current = source;
-      pauseOffsetRef.current = safeOffset;
-      playbackStartedAtRef.current = ctx.currentTime;
+      pauseOffsetRef.current = offset;
+      playbackStartedAtRef.current = startedAt;
       usingBrowserFallbackRef.current = false;
 
-      if (safeOffset === 0) {
+      const enterLine = (segmentIndex: number, withSound: boolean) => {
+        activeSegmentIndexRef.current = segmentIndex;
+        setActiveSegmentIndex(segmentIndex);
         const ambientTag = segments[segmentIndex]?.ambientSfxTag;
-        if (ambientTag && ambientTag !== "none") {
+        if (withSound && ambientTag && ambientTag !== "none") {
           void playSfx(ambientTag, { volume: 0.16 });
         }
-      }
+      };
 
       src.onended = () => {
-        if (sourceNodeRef.current === src) {
-          sourceNodeRef.current = null;
-          gainNodeRef.current = null;
-        }
-        try {
-          src.disconnect();
-          gain.disconnect();
-        } catch {
-          // Already disconnected
-        }
-
+        if (sourceNodeRef.current === src) teardownSourceNode();
         if (runId !== runIdRef.current || isMuted()) return;
-
-        resetActiveBuffer();
-        const nextIdx = segmentIndex + 1;
-        if (nextIdx < segments.length) {
-          startSegmentRef.current?.(pageIndex, nextIdx);
-        } else {
-          scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
-        }
+        resetActivePage();
+        scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
       };
 
       statusRef.current = "playing";
       setStatus("playing");
-      setActiveSegmentIndex(segmentIndex);
       setVoiceSource(source);
 
       try {
-        src.start(0, safeOffset);
+        src.start(0, offset);
       } catch {
-        if (runId === runIdRef.current) {
-          resetActiveBuffer();
-          scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
-        }
+        resetActivePage();
+        scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
         return;
       }
 
-      prefetchNextSegment(page, segments, segmentIndex + 1, signal);
+      // Resuming mid-line must not repeat that line's sound effect.
+      let line = findLineAt(audio, offset);
+      const atLineStart = audio.cues.some(
+        (cue) => Math.abs(cue.start - offset) < 0.01
+      );
+      enterLine(line, atLineStart);
+      lineTimerRef.current = window.setInterval(() => {
+        const current = findLineAt(audio, offset + ctx.currentTime - startedAt);
+        if (current === line) return;
+        line = current;
+        enterLine(line, true);
+      }, LINE_CHECK_INTERVAL_MS);
+
+      preloadNextPage(pageIndex);
     },
     [
       cancelBrowserSpeech,
-      prefetchNextSegment,
-      resetActiveBuffer,
+      preloadNextPage,
+      resetActivePage,
       scheduleEndOfPage,
       teardownSourceNode,
     ]
   );
 
+  /** Reads the rest of the page with the browser voice, line by line. */
   const speakWithBrowserFallback = useCallback(
     (params: {
       runId: number;
@@ -554,14 +618,7 @@ export function useStoryNarration({
       segmentIndex: number;
       note: string;
     }) => {
-      const { runId, pageIndex, segments, segmentIndex, note } = params;
-      if (runId !== runIdRef.current || isMuted()) return;
-
-      const segment = segments[segmentIndex];
-      if (!segment?.text.trim()) {
-        scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
-        return;
-      }
+      const { runId, pageIndex, segments, note } = params;
 
       if (typeof window === "undefined" || !("speechSynthesis" in window)) {
         setStatusNote("Audio narration is unavailable in this browser.");
@@ -570,94 +627,104 @@ export function useStoryNarration({
       }
 
       teardownSourceNode();
-      cancelBrowserSpeech();
-      resetActiveBuffer();
-
+      resetActivePage();
       usingBrowserFallbackRef.current = true;
-      activeSegmentIndexRef.current = segmentIndex;
       activeVoiceSourceRef.current = "browser";
-
-      const utterance = new SpeechSynthesisUtterance(segment.text.trim());
-      const tuning = BROWSER_VOICE_TUNING[segment.mood];
-      utterance.rate = tuning.rate;
-      utterance.pitch = tuning.pitch;
-      const voice = pickBrowserEnglishVoice();
-      if (voice) {
-        utterance.voice = voice;
-      }
-
-      const ambientTag = segment.ambientSfxTag;
-      if (ambientTag && ambientTag !== "none") {
-        void playSfx(ambientTag, { volume: 0.16 });
-      }
-
-      let started = false;
-      utterance.onstart = () => {
-        started = true;
-      };
-
-      const advance = () => {
-        clearSpeechTimer();
-        if (utteranceRef.current === utterance) {
-          utteranceRef.current = null;
-        }
-        if (runId !== runIdRef.current || isMuted()) return;
-        const nextIdx = segmentIndex + 1;
-        if (nextIdx < segments.length) {
-          startSegmentRef.current?.(pageIndex, nextIdx);
-        } else {
-          scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
-        }
-      };
-
-      utterance.onend = advance;
-      utterance.onerror = (event) => {
-        if (event.error === "canceled" || event.error === "interrupted") return;
-        advance();
-      };
-
-      utteranceRef.current = utterance;
-      statusRef.current = "playing";
-      setStatus("playing");
-      setActiveSegmentIndex(segmentIndex);
-      setVoiceSource("browser");
       setStatusNote(note);
 
-      try {
-        // Clear anything left in the queue so this sentence starts now.
-        window.speechSynthesis.cancel();
-        window.speechSynthesis.speak(utterance);
-      } catch {
-        stopInternal(false);
-        return;
-      }
-
-      // Some browsers drop an utterance without ever firing end or error.
-      speechTimerRef.current = window.setTimeout(() => {
-        speechTimerRef.current = null;
-        if (runId !== runIdRef.current) return;
+      const speakLine = (fromIndex: number) => {
+        if (runId !== runIdRef.current || isMuted()) return;
         cancelBrowserSpeech();
-        if (started) {
-          advance();
-        } else {
-          stopInternal(false);
-          setStatusNote(
-            "Browser voice did not respond. Tap Read Aloud to try again."
-          );
+
+        let segmentIndex = fromIndex;
+        while (segmentIndex < segments.length && !segments[segmentIndex].text.trim()) {
+          segmentIndex += 1;
         }
-      }, getSpeechTimeoutMs(segment.text, tuning.rate));
+        const segment = segments[segmentIndex];
+        if (!segment) {
+          scheduleEndOfPage(runId, pageIndex, AUTO_TURN_DELAY_MS);
+          return;
+        }
+
+        const utterance = new SpeechSynthesisUtterance(segment.text.trim());
+        const tuning = BROWSER_VOICE_TUNING[segment.mood];
+        utterance.rate = tuning.rate;
+        utterance.pitch = tuning.pitch;
+        const voice = pickBrowserEnglishVoice();
+        if (voice) {
+          utterance.voice = voice;
+        }
+
+        const ambientTag = segment.ambientSfxTag;
+        if (ambientTag && ambientTag !== "none") {
+          void playSfx(ambientTag, { volume: 0.16 });
+        }
+
+        let started = false;
+        utterance.onstart = () => {
+          started = true;
+        };
+
+        const advance = () => {
+          clearSpeechTimer();
+          if (utteranceRef.current === utterance) {
+            utteranceRef.current = null;
+          }
+          speakLine(segmentIndex + 1);
+        };
+
+        utterance.onend = advance;
+        utterance.onerror = (event) => {
+          if (event.error === "canceled" || event.error === "interrupted") return;
+          advance();
+        };
+
+        utteranceRef.current = utterance;
+        activeSegmentIndexRef.current = segmentIndex;
+        statusRef.current = "playing";
+        setStatus("playing");
+        setActiveSegmentIndex(segmentIndex);
+        setVoiceSource("browser");
+
+        try {
+          // Clear anything left in the queue so this sentence starts now.
+          window.speechSynthesis.cancel();
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          stopInternal(false);
+          return;
+        }
+
+        // Some browsers drop an utterance without ever firing end or error.
+        speechTimerRef.current = window.setTimeout(() => {
+          speechTimerRef.current = null;
+          if (runId !== runIdRef.current) return;
+          cancelBrowserSpeech();
+          if (started) {
+            advance();
+          } else {
+            stopInternal(false);
+            setStatusNote(
+              "Browser voice did not respond. Tap Read Aloud to try again."
+            );
+          }
+        }, getSpeechTimeoutMs(segment.text, tuning.rate));
+      };
+
+      speakLine(params.segmentIndex);
     },
     [
       cancelBrowserSpeech,
       clearSpeechTimer,
-      resetActiveBuffer,
+      resetActivePage,
       scheduleEndOfPage,
       stopInternal,
       teardownSourceNode,
     ]
   );
 
-  const startSegment = useCallback(
+  /** Waits for the whole page to be ready, then reads it from the given line. */
+  const startPage = useCallback(
     (pageIndex: number, segmentIndex: number) => {
       if (isMuted()) {
         setStatusNote("Sound is muted — turn Sound on to listen.");
@@ -671,20 +738,18 @@ export function useStoryNarration({
       const runId = runIdRef.current;
       finishedPageRef.current = null;
       clearTimers();
-      abortActiveRequests(
-        page ? `${voiceEngineRef.current}:${page.id}:${segmentIndex}` : undefined
-      );
       teardownSourceNode();
       cancelBrowserSpeech();
-      resetActiveBuffer();
+      resetActivePage();
 
-      if (!page || segments.length === 0) {
+      if (!page || !segments.some((line) => line.text.trim())) {
         activeSegmentIndexRef.current = null;
         setActiveSegmentIndex(null);
         if (autoTurnRef.current && pageIndex < pagesRef.current.length - 1) {
           statusRef.current = "loading";
           setStatus("loading");
           setVoiceSource("idle");
+          preloadNextPage(pageIndex);
           scheduleEndOfPage(runId, pageIndex, WORDLESS_PAGE_DELAY_MS);
         } else {
           stopInternal(false);
@@ -693,10 +758,6 @@ export function useStoryNarration({
       }
 
       const clampedIdx = Math.max(0, Math.min(segmentIndex, segments.length - 1));
-      const segment = segments[clampedIdx];
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-
       activeSegmentIndexRef.current = clampedIdx;
       statusRef.current = "loading";
       setStatus("loading");
@@ -707,43 +768,35 @@ export function useStoryNarration({
 
       void (async () => {
         const activeEngine = voiceEngineRef.current;
+        const key = pageAudioKey(activeEngine, page);
         const coolingDown =
           activeEngine === "gemini" && isGeminiTtsCoolingDown();
-        // Errors after synthesis (decode, playback) say nothing about Gemini.
+        const isStale = () => runId !== runIdRef.current || isMuted();
+        // Errors after the page is made say nothing about Gemini.
         let synthesized = false;
         try {
-          const result = await synthesizeSegmentAudio({
-            bookId: bookIdRef.current,
-            pageId: page.id,
-            segmentIndex: clampedIdx,
-            segment,
-            signal: controller.signal,
-            cacheOnly: coolingDown,
-            engine: activeEngine,
-            onLocalProgress: (percent) => {
-              if (voiceEngineRef.current !== "kokoro") return;
-              setLocalVoiceProgress(percent >= 100 ? null : percent);
-            },
-          });
-
+          const wasReady = pageAudio.isReady(key);
+          const loading = loadPage(page, coolingDown);
+          const audio =
+            activeEngine === "gemini"
+              ? await withTimeLimit(loading, GEMINI_PAGE_WAIT_LIMIT_MS)
+              : await loading;
           synthesized = true;
-
-          if (runId !== runIdRef.current || controller.signal.aborted || isMuted()) {
-            return;
-          }
+          if (isStale()) return;
 
           // A failure covered by Soft Local still counts towards the cooldown.
-          if (result.geminiError) recordGeminiTtsFailure();
+          if (audio.geminiError && !wasReady) recordGeminiTtsFailure();
 
-          if (result.source === "kokoro" || result.geminiError) {
+          if (audio.source === "kokoro" || audio.geminiError) {
             setLocalVoiceProgress(null);
             setStatusNote(
               activeEngine === "gemini"
                 ? "Using Soft Local voice while Gemini is unavailable."
                 : null
             );
-          } else if (result.source === "gemini") {
+          } else if (audio.source === "gemini") {
             recordGeminiTtsSuccess();
+            preloadPausedRef.current = false;
             setStatusNote(null);
           } else if (!coolingDown) {
             setStatusNote(null);
@@ -758,8 +811,9 @@ export function useStoryNarration({
             );
           }
           // A stopped context never fires onended, so don't start on one.
-          if (!(await resumeAudioContext(ctx))) {
-            if (runId !== runIdRef.current || controller.signal.aborted) return;
+          const running = await resumeAudioContext(ctx);
+          if (isStale()) return;
+          if (!running) {
             speakWithBrowserFallback({
               runId,
               pageIndex,
@@ -770,34 +824,21 @@ export function useStoryNarration({
             return;
           }
 
-          const arrayBuffer = await result.blob.arrayBuffer();
-          const decoded = await ctx.decodeAudioData(arrayBuffer);
-
-          if (runId !== runIdRef.current || controller.signal.aborted || isMuted()) {
-            return;
-          }
-
-          playBufferFromOffset({
+          const cue = audio.cues.find((c) => c.segmentIndex >= clampedIdx);
+          playPage({
             runId,
             ctx,
-            buffer: decoded,
+            audio,
             page,
             pageIndex,
             segments,
-            segmentIndex: clampedIdx,
-            source: result.source,
-            offsetSeconds: 0,
-            signal: controller.signal,
+            source: audio.source,
+            offsetSeconds: cue?.start ?? 0,
           });
         } catch (err) {
-          if (
-            runId !== runIdRef.current ||
-            controller.signal.aborted ||
-            isMuted() ||
-            (err instanceof TtsSynthesisError && err.code === "ABORTED")
-          ) {
-            return;
-          }
+          if (isStale()) return;
+          // Don't let a request that hung block the next try.
+          if (!synthesized) pageAudio.drop(key);
 
           if (activeEngine === "kokoro") {
             setLocalVoiceProgress(null);
@@ -812,15 +853,19 @@ export function useStoryNarration({
             segmentIndex: clampedIdx,
             note: getFallbackStatusNote(err, coolingDown, activeEngine),
           });
+          // Give the next page a chance at the real voice.
+          preloadNextPage(pageIndex);
         }
       })();
     },
     [
-      abortActiveRequests,
       cancelBrowserSpeech,
       clearTimers,
-      playBufferFromOffset,
-      resetActiveBuffer,
+      loadPage,
+      pageAudio,
+      playPage,
+      preloadNextPage,
+      resetActivePage,
       scheduleEndOfPage,
       speakWithBrowserFallback,
       stopInternal,
@@ -829,8 +874,8 @@ export function useStoryNarration({
   );
 
   useEffect(() => {
-    startSegmentRef.current = startSegment;
-  }, [startSegment]);
+    startPageRef.current = startPage;
+  }, [startPage]);
 
   const togglePlayPause = useCallback(() => {
     void unlockAudio();
@@ -864,27 +909,16 @@ export function useStoryNarration({
       currentStatus === "paused" &&
       page &&
       !usingBrowserFallbackRef.current &&
-      activeBufferRef.current &&
-      activeBufferPageIdRef.current === page.id &&
-      activeSegmentIndexRef.current !== null &&
-      (activeVoiceSourceRef.current === "gemini" ||
-        activeVoiceSourceRef.current === "kokoro" ||
-        activeVoiceSourceRef.current === "cache") &&
-      pauseOffsetRef.current < activeBufferRef.current.duration - 0.05
+      activePageRef.current?.pageId === page.id
     ) {
+      const audio = activePageRef.current.audio;
+      const resumeOffset = pauseOffsetRef.current;
+      const resumeSource = activeVoiceSourceRef.current;
       runIdRef.current += 1;
       const runId = runIdRef.current;
-      const controller = new AbortController();
-      abortControllerRef.current = controller;
-      const resumeOffset = pauseOffsetRef.current;
-      const resumeSegmentIdx = activeSegmentIndexRef.current;
-      const resumeSource = activeVoiceSourceRef.current;
-      const cachedBuffer = activeBufferRef.current;
 
-      const ctxPromise = getUnlockedAudioContext();
-      void ctxPromise.then(async (ctx) => {
-        const isStale = () =>
-          runId !== runIdRef.current || controller.signal.aborted || isMuted();
+      void getUnlockedAudioContext().then(async (ctx) => {
+        const isStale = () => runId !== runIdRef.current || isMuted();
         if (isStale()) return;
         // A stopped context never fires onended, so don't resume on one.
         const running = ctx !== null && (await resumeAudioContext(ctx));
@@ -894,22 +928,20 @@ export function useStoryNarration({
             runId,
             pageIndex,
             segments,
-            segmentIndex: resumeSegmentIdx,
+            segmentIndex: findLineAt(audio, resumeOffset),
             note: "Using browser voice (audio was interrupted).",
           });
           return;
         }
-        playBufferFromOffset({
+        playPage({
           runId,
           ctx,
-          buffer: cachedBuffer,
+          audio,
           page,
           pageIndex,
           segments,
-          segmentIndex: resumeSegmentIdx,
           source: resumeSource,
           offsetSeconds: resumeOffset,
-          signal: controller.signal,
         });
       });
       return;
@@ -919,22 +951,22 @@ export function useStoryNarration({
       currentStatus === "paused" && activeSegmentIndexRef.current !== null
         ? activeSegmentIndexRef.current
         : 0;
-    startSegment(pageIndex, startIdx);
+    startPage(pageIndex, startIdx);
   }, [
     pauseInternal,
-    playBufferFromOffset,
+    playPage,
     scheduleEndOfPage,
     speakWithBrowserFallback,
-    startSegment,
+    startPage,
   ]);
 
   const playFromSegment = useCallback(
     (segmentIndex: number) => {
       void unlockAudio();
       primeSpeechSynthesis();
-      startSegment(currentPageIndexRef.current, segmentIndex);
+      startPage(currentPageIndexRef.current, segmentIndex);
     },
-    [startSegment]
+    [startPage]
   );
 
   const stop = useCallback(() => {
@@ -962,7 +994,7 @@ export function useStoryNarration({
         if (!isKokoroLoaded()) {
           setLocalVoiceProgress(0);
           if (wasActive && !isMuted()) {
-            startSegmentRef.current?.(resumePageIndex, resumeSegmentIndex);
+            startPageRef.current?.(resumePageIndex, resumeSegmentIndex);
           } else {
             void preloadKokoro((percent) => {
               if (voiceEngineRef.current !== "kokoro") return;
@@ -983,18 +1015,51 @@ export function useStoryNarration({
         } else {
           setLocalVoiceProgress(null);
           if (wasActive && !isMuted()) {
-            startSegmentRef.current?.(resumePageIndex, resumeSegmentIndex);
+            startPageRef.current?.(resumePageIndex, resumeSegmentIndex);
           }
         }
       } else {
         setLocalVoiceProgress(null);
         if (wasActive && !isMuted()) {
-          startSegmentRef.current?.(resumePageIndex, resumeSegmentIndex);
+          startPageRef.current?.(resumePageIndex, resumeSegmentIndex);
         }
       }
     },
     [stopInternal]
   );
+
+  // Load the page that was just opened, then the one after it.
+  useEffect(() => {
+    retainNearbyPages(currentPageIndex);
+    const timer = window.setTimeout(() => {
+      // Soft Local is a large download, so it waits for the first Read Aloud.
+      if (voiceEngine === "kokoro" && !isKokoroLoaded()) return;
+      const page = pagesRef.current[currentPageIndex];
+      if (!page) return;
+      const loading = preloadPage(page);
+      if (!loading) {
+        if (getSpeakableSegments(page).length === 0) preloadNextPage(currentPageIndex);
+        return;
+      }
+      loading
+        .then(() => {
+          if (currentPageIndexRef.current === currentPageIndex) {
+            preloadNextPage(currentPageIndex);
+          }
+        })
+        .catch(() => {
+          // Tried again when the page is read
+        });
+    }, PAGE_OPEN_LOAD_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [
+    bookId,
+    currentPageIndex,
+    preloadNextPage,
+    preloadPage,
+    retainNearbyPages,
+    voiceEngine,
+  ]);
 
   // Resume automatically from segment 0 when auto-turn advances to the target page.
   useEffect(() => {
@@ -1003,7 +1068,7 @@ export function useStoryNarration({
       if (pendingAutoPlayPageRef.current !== currentPageIndex) return;
       pendingAutoPlayPageRef.current = null;
       if (isMuted()) return;
-      startSegmentRef.current?.(currentPageIndex, 0);
+      startPageRef.current?.(currentPageIndex, 0);
     }, 60);
 
     return () => {
@@ -1019,10 +1084,11 @@ export function useStoryNarration({
         (statusRef.current === "playing" || statusRef.current === "loading")
       ) {
         pauseInternal();
+        pageAudio.cancelUnfinished();
         setStatusNote("Narration paused while sound is muted.");
       }
     });
-  }, [pauseInternal]);
+  }, [pageAudio, pauseInternal]);
 
   // Cancel all audio, timers, speech, and pending fetches on unmount.
   useEffect(() => {
@@ -1030,16 +1096,16 @@ export function useStoryNarration({
       runIdRef.current += 1;
       pendingAutoPlayPageRef.current = null;
       clearTimers();
-      abortActiveRequests();
       teardownSourceNode();
       cancelBrowserSpeech();
-      resetActiveBuffer();
+      resetActivePage();
+      pageAudio.retain([]);
     };
   }, [
-    abortActiveRequests,
     cancelBrowserSpeech,
     clearTimers,
-    resetActiveBuffer,
+    pageAudio,
+    resetActivePage,
     teardownSourceNode,
   ]);
 
