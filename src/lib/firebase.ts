@@ -1,6 +1,7 @@
 // src/lib/firebase.ts
 import { initializeApp, type FirebaseOptions } from "firebase/app";
 import {
+  getToken,
   initializeAppCheck,
   ReCaptchaEnterpriseProvider,
   type AppCheck,
@@ -48,6 +49,88 @@ export function initStoryStageAppCheck(): AppCheck | null {
 
 // Initialize App Check before issuing Firebase AI Logic calls.
 initStoryStageAppCheck();
+
+export class AppCheckTokenError extends Error {
+  constructor(message: string, cause?: unknown) {
+    super(message, cause !== undefined ? { cause } : undefined);
+    this.name = "AppCheckTokenError";
+  }
+}
+
+function formatAppCheckErrorMessage(err: unknown): string {
+  const errorObj =
+    typeof err === "object" && err !== null
+      ? (err as {
+          code?: unknown;
+          message?: unknown;
+          customData?: { httpStatus?: unknown };
+        })
+      : null;
+
+  const code = typeof errorObj?.code === "string" ? errorObj.code : "";
+  const rawMessage =
+    err instanceof Error
+      ? err.message
+      : typeof errorObj?.message === "string"
+        ? errorObj.message
+        : String(err);
+  const lowerMessage = rawMessage.toLowerCase();
+  const httpStatus =
+    typeof errorObj?.customData?.httpStatus === "number"
+      ? errorObj.customData.httpStatus
+      : /\b403\b/.test(rawMessage)
+        ? 403
+        : /\b400\b/.test(rawMessage)
+          ? 400
+          : null;
+
+  if (
+    import.meta.env.DEV &&
+    (httpStatus === 403 || lowerMessage.includes("exchangedebugtoken"))
+  ) {
+    return "App Check localhost debug token is not safelisted (403). Register the debug token printed by Firebase App Check in the browser console under Firebase Console → App Check → Apps → Manage debug tokens.";
+  }
+
+  if (
+    code === "appCheck/fetch-network-error" ||
+    code === "appCheck/exchange-timeout" ||
+    lowerMessage.includes("failed to fetch") ||
+    lowerMessage.includes("network") ||
+    lowerMessage.includes("enterprise.js")
+  ) {
+    return "App Check could not reach reCAPTCHA or Firebase App Check. Check your network and make sure ad blockers or Safari content blockers are not blocking google.com/recaptcha/enterprise.js or gstatic.com/recaptcha.";
+  }
+
+  if (
+    code === "appCheck/recaptcha-error" ||
+    code === "appCheck/fetch-status-error" ||
+    code === "appCheck/initial-throttle" ||
+    code === "appCheck/throttled" ||
+    httpStatus === 400 ||
+    httpStatus === 403
+  ) {
+    const statusLabel = httpStatus ? ` (HTTP ${httpStatus})` : "";
+    const projectLabel = firebaseConfig.projectId || "this Firebase project";
+    return `App Check token exchange failed${statusLabel}. Check that the reCAPTCHA Enterprise site key is score-based (not checkbox), exists in project ${projectLabel}, allows this domain, and that recaptcha/enterprise.js is not blocked by an ad or content blocker.`;
+  }
+
+  return `App Check failed to mint a verification token: ${rawMessage}`;
+}
+
+export async function assertAppCheckReady(): Promise<void> {
+  if (!appCheckInstance) {
+    throw new AppCheckTokenError(
+      "App Check is not configured (missing reCAPTCHA site key)."
+    );
+  }
+
+  try {
+    await getToken(appCheckInstance, false);
+  } catch (err) {
+    console.error("[StoryStage AppCheck]", err);
+    throw new AppCheckTokenError(formatAppCheckErrorMessage(err), err);
+  }
+}
 
 // Uses the Gemini Developer API backend (eligible for Spark free tier).
 export const ai = getAI(firebaseApp, {

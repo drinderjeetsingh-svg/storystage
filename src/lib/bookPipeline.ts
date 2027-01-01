@@ -13,7 +13,12 @@ import {
   runStageAAnalyzePage,
   runStageBOrderPages,
 } from "./geminiStages";
-import { compressImageForGemini, rotateImageBlob, type PreparedImage } from "./mediaPrep";
+import {
+  compressImageForGemini,
+  isLikelyHeicFile,
+  rotateImageBlob,
+  type PreparedImage,
+} from "./mediaPrep";
 import type { BookOrderResult, PageAnalysisResult } from "./schemas";
 
 export interface ImportProgress {
@@ -37,8 +42,11 @@ function isPdfFile(file: File): boolean {
   return file.type === "application/pdf" || /\.pdf$/i.test(file.name);
 }
 
-function isImageFile(file: File): boolean {
-  return file.type.startsWith("image/") || /\.(jpe?g|png|webp|gif|heic|heif|bmp)$/i.test(file.name);
+function isSupportedImageFile(file: File): boolean {
+  return (
+    file.type.startsWith("image/") ||
+    /\.(heic|heif|jpe?g|png|webp|gif|bmp|avif)$/i.test(file.name)
+  );
 }
 
 function deriveInitialTitle(files: File[], isPdf: boolean): string {
@@ -140,7 +148,7 @@ export async function importAndProcessBook(
   }
 
   const pdfFiles = files.filter(isPdfFile);
-  const imageFiles = files.filter(isImageFile);
+  const imageFiles = files.filter(isSupportedImageFile);
   const usePdf = pdfFiles.length > 0;
 
   let selectedPdf: File | null = null;
@@ -235,7 +243,9 @@ export async function importAndProcessBook(
         phase: "preparing",
         current: i + 1,
         total: selectedImages.length,
-        message: `Preparing image ${i + 1} of ${selectedImages.length}...`,
+        message: isLikelyHeicFile(file)
+          ? `Converting iPhone HEIC photo ${i + 1} of ${selectedImages.length}...`
+          : `Preparing image ${i + 1} of ${selectedImages.length}...`,
       });
 
       const image = await compressImageForGemini(file, 1280, 0.82);

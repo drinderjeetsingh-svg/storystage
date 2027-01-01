@@ -5,7 +5,7 @@ import {
   type GenerationConfig,
   type Part,
 } from "firebase/ai";
-import { ai, GEMINI_MODEL } from "./firebase";
+import { ai, assertAppCheckReady, GEMINI_MODEL } from "./firebase";
 import { blobToBase64 } from "./mediaPrep";
 import {
   BookOrderZod,
@@ -118,6 +118,7 @@ async function withBackoff<T>(
 export async function runStageAAnalyzePage(
   jpegBlob: Blob
 ): Promise<PageAnalysisResult> {
+  await assertAppCheckReady();
   const base64 = await blobToBase64(jpegBlob);
 
   const model = getGenerativeModel(ai, {
@@ -168,6 +169,7 @@ export async function runStageBOrderPages(
   if (pages.length > MAX_PAGES_PER_BOOK) {
     throw new Error(`MVP supports up to ${MAX_PAGES_PER_BOOK} pages per book.`);
   }
+  await assertAppCheckReady();
 
   const model = getGenerativeModel(ai, {
     model: GEMINI_MODEL,
@@ -220,6 +222,10 @@ export async function runStageCVoiceQuest(
   options?: { signal?: AbortSignal }
 ): Promise<QuestTurnResult> {
   const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new DOMException("Request aborted.", "AbortError");
+  }
+  await assertAppCheckReady();
   if (signal?.aborted) {
     throw new DOMException("Request aborted.", "AbortError");
   }

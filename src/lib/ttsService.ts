@@ -6,7 +6,7 @@ import {
   type TextPart,
 } from "firebase/ai";
 import { getCachedAudio, putCachedAudio } from "./db";
-import { ai } from "./firebase";
+import { ai, assertAppCheckReady } from "./firebase";
 import type { PageAnalysisResult } from "./schemas";
 
 export type StorySegment = PageAnalysisResult["segments"][number];
@@ -394,6 +394,12 @@ export async function synthesizeSegmentAudio(
     throw new TtsSynthesisError("OFFLINE", "Device is offline.", false);
   }
 
+  await assertAppCheckReady();
+
+  if (signal?.aborted) {
+    throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
+  }
+
   const model = getTtsModel(voiceName);
   // Keep segment.text strictly verbatim; delivery cues live only in speechMetadata.style.
   const textPart: TextPart = {
@@ -450,6 +456,12 @@ export async function synthesizeQuestReplyAudio(
 
   if (typeof navigator !== "undefined" && !navigator.onLine) {
     throw new TtsSynthesisError("OFFLINE", "Device is offline.", false);
+  }
+
+  await assertAppCheckReady();
+
+  if (signal?.aborted) {
+    throw new TtsSynthesisError("ABORTED", "Voice Quest reply cancelled.", false);
   }
 
   const normalizedSpeaker = speakerName.trim().toLowerCase();

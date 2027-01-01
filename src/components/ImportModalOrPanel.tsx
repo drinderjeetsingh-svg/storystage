@@ -37,7 +37,8 @@ export function ImportModalOrPanel({
   onClose,
   onImportComplete,
 }: ImportModalOrPanelProps) {
-  const inputRef = useRef<HTMLInputElement | null>(null);
+  const photoInputRef = useRef<HTMLInputElement | null>(null);
+  const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
 
   const [isDragging, setIsDragging] = useState(false);
@@ -45,10 +46,10 @@ export function ImportModalOrPanel({
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  async function startImport(fileList: FileList | null) {
+  async function startImport(fileList: FileList | File[] | null) {
     if (!fileList || fileList.length === 0 || isRunning) return;
 
-    const files = Array.from(fileList);
+    const files = Array.isArray(fileList) ? fileList : Array.from(fileList);
     const controller = new AbortController();
     abortRef.current = controller;
 
@@ -84,8 +85,16 @@ export function ImportModalOrPanel({
     } finally {
       abortRef.current = null;
       setIsRunning(false);
-      if (inputRef.current) inputRef.current.value = "";
+      if (photoInputRef.current) photoInputRef.current.value = "";
+      if (pdfInputRef.current) pdfInputRef.current.value = "";
     }
+  }
+
+  function handleFileInputChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const selected = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = "";
+    if (selected.length === 0) return;
+    void startImport(selected);
   }
 
   function handleCancel() {
@@ -162,16 +171,23 @@ export function ImportModalOrPanel({
           isDragging
             ? "border-amber-500 bg-amber-50/80"
             : "border-[#D8CAB3] bg-[#FAF6EF]/80 hover:border-amber-400"
-        } ${isRunning ? "pointer-events-none opacity-80" : "cursor-pointer"}`}
-        onClick={() => !isRunning && inputRef.current?.click()}
+        } ${isRunning ? "pointer-events-none opacity-80" : ""}`}
       >
         <input
-          ref={inputRef}
+          ref={photoInputRef}
           type="file"
-          accept="image/*,.pdf"
+          accept="image/*"
           multiple
           disabled={isRunning}
-          onChange={(e) => void startImport(e.target.files)}
+          onChange={handleFileInputChange}
+          className="sr-only"
+        />
+        <input
+          ref={pdfInputRef}
+          type="file"
+          accept="application/pdf,.pdf"
+          disabled={isRunning}
+          onChange={handleFileInputChange}
           className="sr-only"
         />
 
@@ -189,10 +205,37 @@ export function ImportModalOrPanel({
         <p className="mt-1 text-sm text-[#6B5D4F]">
           {isRunning
             ? "Keep this tab open while pages are saved and read locally."
-            : "or click to browse from your device"}
+            : `JPG, PNG, WebP, iPhone HEIC photos (up to ${MAX_PAGES_PER_BOOK}) or 1 PDF`}
         </p>
 
-        <div className="mt-4 flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-[#6B5D4F]">
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={(e) => {
+              e.stopPropagation();
+              photoInputRef.current?.click();
+            }}
+            className="inline-flex items-center gap-2 rounded-full bg-amber-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-amber-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-600 disabled:opacity-50"
+          >
+            <Images className="h-4 w-4" />
+            <span>Choose Photos</span>
+          </button>
+          <button
+            type="button"
+            disabled={isRunning}
+            onClick={(e) => {
+              e.stopPropagation();
+              pdfInputRef.current?.click();
+            }}
+            className="inline-flex items-center gap-2 rounded-full border border-[#D8CAB3] bg-white px-5 py-2.5 text-sm font-semibold text-[#2B241E] shadow-xs transition hover:border-amber-400 hover:bg-amber-50/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-600 disabled:opacity-50"
+          >
+            <FileText className="h-4 w-4 text-amber-700" />
+            <span>Import PDF</span>
+          </button>
+        </div>
+
+        <div className="mt-5 flex flex-wrap items-center justify-center gap-2 text-xs font-medium text-[#6B5D4F]">
           <span className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 ring-1 ring-[#E5DAC7]">
             <Images className="h-3.5 w-3.5 text-amber-700" />
             1–{MAX_PAGES_PER_BOOK} photos
