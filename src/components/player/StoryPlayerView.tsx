@@ -254,6 +254,12 @@ export function StoryPlayerView({
     [currentIndex, narration, pages.length, performPageFlip, voiceQuest]
   );
 
+  // Switching voices starts no audio by itself, so only a spoken reply has to
+  // yield; a question being recorded or answered carries on.
+  function stopQuestSpeech() {
+    if (voiceQuest.status === "speaking") voiceQuest.stopAudio();
+  }
+
   const handleToggleReadAloud = useCallback(() => {
     if (narration.status === "idle" || narration.status === "paused") {
       voiceQuest.stopAudio();
@@ -649,7 +655,7 @@ export function StoryPlayerView({
                 <button
                   type="button"
                   onClick={() => {
-                    voiceQuest.stopAudio();
+                    stopQuestSpeech();
                     narration.setVoiceEngine("gemini");
                   }}
                   aria-pressed={narration.voiceEngine === "gemini"}
@@ -664,7 +670,7 @@ export function StoryPlayerView({
                 <button
                   type="button"
                   onClick={() => {
-                    voiceQuest.stopAudio();
+                    stopQuestSpeech();
                     narration.setVoiceEngine("kokoro");
                   }}
                   aria-pressed={narration.voiceEngine === "kokoro"}

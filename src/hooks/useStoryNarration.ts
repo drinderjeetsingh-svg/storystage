@@ -1,9 +1,11 @@
 // src/hooks/useStoryNarration.ts
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  getSpeechTimeoutMs,
   getUnlockedAudioContext,
   isMuted,
   playSfx,
+  resumeAudioContext,
   subscribeMuteChange,
   unlockAudio,
 } from "../lib/audioEngine";
@@ -183,6 +185,9 @@ export function useStoryNarration({
 
   const runIdRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
+  const prefetchRef = useRef<{ key: string; controller: AbortController } | null>(
+    null
+  );
   const autoTurnTimerRef = useRef<number | null>(null);
   const pendingAutoPlayPageRef = useRef<number | null>(null);
   const startSegmentRef = useRef<
@@ -200,6 +205,7 @@ export function useStoryNarration({
   const pauseOffsetRef = useRef(0);
   const usingBrowserFallbackRef = useRef(false);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const speechTimerRef = useRef<number | null>(null);
 
   const geminiFailuresRef = useRef(0);
   const geminiCooldownUntilRef = useRef(0);
@@ -258,7 +264,15 @@ export function useStoryNarration({
     }
   }, []);
 
+  const clearSpeechTimer = useCallback(() => {
+    if (speechTimerRef.current !== null) {
+      window.clearTimeout(speechTimerRef.current);
+      speechTimerRef.current = null;
+    }
+  }, []);
+
   const cancelBrowserSpeech = useCallback(() => {
+    clearSpeechTimer();
     const currentUtterance = utteranceRef.current;
     if (currentUtterance) {
       currentUtterance.onend = null;
@@ -272,12 +286,18 @@ export function useStoryNarration({
         // Non-fatal
       }
     }
-  }, []);
+  }, [clearSpeechTimer]);
 
-  const abortActiveRequests = useCallback(() => {
+  // keepPrefetchKey spares a prefetch of the sentence that is about to play.
+  const abortActiveRequests = useCallback((keepPrefetchKey?: string) => {
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
       abortControllerRef.current = null;
+    }
+    const prefetch = prefetchRef.current;
+    if (prefetch && prefetch.key !== keepPrefetchKey) {
+      prefetch.controller.abort();
+      prefetchRef.current = null;
     }
   }, []);
 
@@ -377,6 +397,7 @@ export function useStoryNarration({
       nextIndex: number,
       signal: AbortSignal
     ) => {
+      // Its own controller: starting the next sentence must not cancel it.
       if (nextIndex >= segments.length) return;
       if (isMuted() || signal.aborted) return;
 
@@ -391,12 +412,19 @@ export function useStoryNarration({
       const nextSegment = segments[nextIndex];
       if (!nextSegment?.text.trim()) return;
 
+      const key = `${engine}:${page.id}:${nextIndex}`;
+      const previous = prefetchRef.current;
+      if (previous && previous.key !== key) previous.controller.abort();
+      const controller =
+        previous?.key === key ? previous.controller : new AbortController();
+      prefetchRef.current = { key, controller };
+
       void synthesizeSegmentAudio({
         bookId: bookIdRef.current,
         pageId: page.id,
         segmentIndex: nextIndex,
         segment: nextSegment,
-        signal,
+        signal: controller.signal,
         engine,
       }).catch(() => {
         // Swallow prefetch errors so active playback is never disrupted.
@@ -556,7 +584,13 @@ export function useStoryNarration({
         void playSfx(ambientTag, { volume: 0.16 });
       }
 
+      let started = false;
+      utterance.onstart = () => {
+        started = true;
+      };
+
       const advance = () => {
+        clearSpeechTimer();
         if (utteranceRef.current === utterance) {
           utteranceRef.current = null;
         }
@@ -586,10 +620,27 @@ export function useStoryNarration({
         window.speechSynthesis.speak(utterance);
       } catch {
         stopInternal(false);
+        return;
       }
+
+      // Some browsers drop an utterance without ever firing end or error.
+      speechTimerRef.current = window.setTimeout(() => {
+        speechTimerRef.current = null;
+        if (runId !== runIdRef.current) return;
+        cancelBrowserSpeech();
+        if (started) {
+          advance();
+        } else {
+          stopInternal(false);
+          setStatusNote(
+            "Browser voice did not respond. Tap Read Aloud to try again."
+          );
+        }
+      }, getSpeechTimeoutMs(segment.text, tuning.rate));
     },
     [
       cancelBrowserSpeech,
+      clearSpeechTimer,
       resetActiveBuffer,
       scheduleEndOfPage,
       stopInternal,
@@ -610,7 +661,9 @@ export function useStoryNarration({
       runIdRef.current += 1;
       const runId = runIdRef.current;
       clearTimers();
-      abortActiveRequests();
+      abortActiveRequests(
+        page ? `${voiceEngineRef.current}:${page.id}:${segmentIndex}` : undefined
+      );
       teardownSourceNode();
       cancelBrowserSpeech();
       resetActiveBuffer();
@@ -688,12 +741,17 @@ export function useStoryNarration({
               false
             );
           }
-          if (ctx.state === "suspended") {
-            try {
-              await ctx.resume();
-            } catch {
-              // Proceed; browser may still allow or throw below
-            }
+          // A stopped context never fires onended, so don't start on one.
+          if (!(await resumeAudioContext(ctx))) {
+            if (runId !== runIdRef.current || controller.signal.aborted) return;
+            speakWithBrowserFallback({
+              runId,
+              pageIndex,
+              segments,
+              segmentIndex: clampedIdx,
+              note: "Using browser voice (audio was interrupted).",
+            });
+            return;
           }
 
           const arrayBuffer = await result.blob.arrayBuffer();

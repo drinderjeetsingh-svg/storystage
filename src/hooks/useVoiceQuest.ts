@@ -1,9 +1,11 @@
 // src/hooks/useVoiceQuest.ts
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  getSpeechTimeoutMs,
   getUnlockedAudioContext,
   isMuted,
   playSfx,
+  resumeAudioContext,
   subscribeMuteChange,
   unlockAudio,
 } from "../lib/audioEngine";
@@ -255,6 +257,7 @@ export function useVoiceQuest({
   const sourceNodeRef = useRef<AudioBufferSourceNode | null>(null);
   const gainNodeRef = useRef<GainNode | null>(null);
   const utteranceRef = useRef<SpeechSynthesisUtterance | null>(null);
+  const speechTimerRef = useRef<number | null>(null);
   const autoStopHandlerRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -389,7 +392,15 @@ export function useVoiceQuest({
     }
   }, []);
 
+  const clearSpeechTimer = useCallback(() => {
+    if (speechTimerRef.current !== null) {
+      window.clearTimeout(speechTimerRef.current);
+      speechTimerRef.current = null;
+    }
+  }, []);
+
   const cancelBrowserSpeech = useCallback(() => {
+    clearSpeechTimer();
     const currentUtterance = utteranceRef.current;
     if (currentUtterance) {
       currentUtterance.onend = null;
@@ -403,7 +414,7 @@ export function useVoiceQuest({
         // Non-fatal
       }
     }
-  }, []);
+  }, [clearSpeechTimer]);
 
   const abortActiveRequest = useCallback(() => {
     if (abortControllerRef.current) {
@@ -412,20 +423,25 @@ export function useVoiceQuest({
     }
   }, []);
 
+  // Yields the audio channel completely: pending reply, open or requested mic,
+  // and any spoken reply.
   const stopAudio = useCallback(() => {
     runIdRef.current += 1;
     clearSfxTimer();
-    if (statusRef.current === "speaking") {
-      abortActiveRequest();
-    }
+    clearRecordingInterval();
+    setRecordingElapsedMs(0);
+    // Also releases a mic request still waiting on the permission prompt.
+    recorderRef.current?.cancel();
+    abortActiveRequest();
     teardownSourceNode();
     cancelBrowserSpeech();
-    if (statusRef.current === "speaking") {
+    if (statusRef.current !== "idle" && statusRef.current !== "error") {
       setStatusSynced("idle");
     }
   }, [
     abortActiveRequest,
     cancelBrowserSpeech,
+    clearRecordingInterval,
     clearSfxTimer,
     setStatusSynced,
     teardownSourceNode,
@@ -513,6 +529,7 @@ export function useVoiceQuest({
       }
 
       const finish = () => {
+        clearSpeechTimer();
         if (utteranceRef.current === utterance) {
           utteranceRef.current = null;
         }
@@ -533,6 +550,12 @@ export function useVoiceQuest({
 
       try {
         window.speechSynthesis.speak(utterance);
+        // Some browsers drop an utterance without ever firing end or error.
+        speechTimerRef.current = window.setTimeout(() => {
+          if (runId !== runIdRef.current) return;
+          cancelBrowserSpeech();
+          finish();
+        }, getSpeechTimeoutMs(text, tuning.rate));
         return true;
       } catch {
         utteranceRef.current = null;
@@ -541,7 +564,13 @@ export function useVoiceQuest({
         return false;
       }
     },
-    [cancelBrowserSpeech, setStatusSynced, teardownSourceNode, updateMessage]
+    [
+      cancelBrowserSpeech,
+      clearSpeechTimer,
+      setStatusSynced,
+      teardownSourceNode,
+      updateMessage,
+    ]
   );
 
   const speakGuideReply = useCallback(
@@ -588,12 +617,12 @@ export function useVoiceQuest({
             false
           );
         }
-        if (ctx.state === "suspended") {
-          try {
-            await ctx.resume();
-          } catch {
-            // Let decode/start proceed or fall back
-          }
+        if (!(await resumeAudioContext(ctx))) {
+          throw new TtsSynthesisError(
+            "UNAVAILABLE",
+            "Web Audio is not running.",
+            false
+          );
         }
 
         const raw = await blob.arrayBuffer();
@@ -672,6 +701,7 @@ export function useVoiceQuest({
       onBeforeStartAudioRef.current();
       clearRecordingInterval();
       setRecordingElapsedMs(0);
+      recorderRef.current?.cancel();
       clearSfxTimer();
       abortActiveRequest();
       teardownSourceNode();
@@ -846,7 +876,8 @@ export function useVoiceQuest({
     } catch (err) {
       setRecordingElapsedMs(0);
       if (err instanceof VoiceRecorderError && err.code === "aborted") {
-        setStatusSynced("idle");
+        // Whatever cancelled the recording may already own the status.
+        if (statusRef.current === "recording") setStatusSynced("idle");
         return;
       }
       const message =
@@ -878,6 +909,8 @@ export function useVoiceQuest({
     teardownSourceNode();
     cancelBrowserSpeech();
     setSessionError(null);
+    const runId = ++runIdRef.current;
+    if (statusRef.current !== "recording") setStatusSynced("idle");
 
     if (!micSupported) {
       setSessionError(
@@ -893,6 +926,7 @@ export function useVoiceQuest({
         maxDurationMs: DEFAULT_MAX_RECORDING_MS,
         onAutoStop: () => autoStopHandlerRef.current?.(),
       });
+      if (runId !== runIdRef.current) return;
       clearRecordingInterval();
       recordingStartAtRef.current = Date.now();
       setRecordingElapsedMs(0);
@@ -905,6 +939,8 @@ export function useVoiceQuest({
         setRecordingElapsedMs(elapsed);
       }, RECORDING_TICK_MS);
     } catch (err) {
+      // Superseded (new question, narration, drawer closed): leave status alone.
+      if (runId !== runIdRef.current) return;
       clearRecordingInterval();
       setRecordingElapsedMs(0);
       if (err instanceof VoiceRecorderError && err.code === "aborted") {

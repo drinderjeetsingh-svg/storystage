@@ -20,12 +20,6 @@ const ALLOWED_VOICES = new Set<KokoroVoiceId>([
 
 const DEFAULT_STORY_SPEED = 0.94;
 
-type NavigatorWithGpu = Navigator & {
-  gpu?: {
-    requestAdapter: () => Promise<unknown>;
-  };
-};
-
 interface FileProgressState {
   loaded: number;
   total: number;
@@ -119,23 +113,6 @@ function handleTransformersProgress(event: RawProgressEvent): void {
   }
 }
 
-async function detectDeviceAndDtype(): Promise<{
-  device: "webgpu" | "wasm";
-  dtype: "fp32" | "q8";
-}> {
-  if (typeof navigator !== "undefined" && "gpu" in navigator) {
-    try {
-      const adapter = await (navigator as NavigatorWithGpu).gpu?.requestAdapter();
-      if (adapter) {
-        return { device: "webgpu", dtype: "q8" };
-      }
-    } catch {
-      // Fall back cleanly to quantized WASM
-    }
-  }
-  return { device: "wasm", dtype: "q8" };
-}
-
 function encodeFloat32PcmAsWav(samples: Float32Array, sampleRate: number): Blob {
   const numChannels = 1;
   const bitsPerSample = 16;
@@ -200,33 +177,17 @@ async function getOrLoadKokoro(
     emitProgress(1);
 
     loadPromise = (async () => {
-      const [{ KokoroTTS: KokoroTtsClass }, runtime] = await Promise.all([
-        import("kokoro-js"),
-        detectDeviceAndDtype(),
-      ]);
+      const { KokoroTTS: KokoroTtsClass } = await import("kokoro-js");
 
-      const loadWithRuntime = (device: "webgpu" | "wasm", dtype: "q8") =>
-        KokoroTtsClass.from_pretrained(KOKORO_MODEL_ID, {
-          device,
-          dtype,
-          progress_callback: (info) => {
-            handleTransformersProgress(info as RawProgressEvent);
-          },
-        });
-
-      let instance: KokoroTTS;
-      if (runtime.device === "webgpu") {
-        try {
-          instance = await loadWithRuntime("webgpu", "q8");
-        } catch {
-          // Fall back cleanly to WASM q8 if WebGPU rejects q8 quantization.
-          fileProgress.clear();
-          maxReportedPercent = 0;
-          instance = await loadWithRuntime("wasm", "q8");
-        }
-      } else {
-        instance = await loadWithRuntime("wasm", "q8");
-      }
+      // WASM only: kokoro-js advises fp32 (a far larger download) on WebGPU,
+      // and q8 there can load cleanly yet produce broken audio.
+      const instance = await KokoroTtsClass.from_pretrained(KOKORO_MODEL_ID, {
+        device: "wasm",
+        dtype: "q8",
+        progress_callback: (info) => {
+          handleTransformersProgress(info as RawProgressEvent);
+        },
+      });
 
       loadedInstance = instance;
       emitProgress(100);
@@ -261,7 +222,7 @@ export async function preloadKokoro(
 
 /**
  * Generates a local `audio/wav` Blob using Kokoro-82M (`af_heart` by default).
- * Calls are serialized to avoid exhausting WASM/WebGPU memory during prefetch.
+ * Calls are serialized to avoid exhausting WASM memory during prefetch.
  */
 export async function synthesizeKokoroAudio(
   text: string,

@@ -10,6 +10,7 @@ import { ai, assertAppCheckReady } from "./firebase";
 import {
   isKokoroLoaded,
   KOKORO_MODEL_ID,
+  preloadKokoro,
   resolveKokoroVoice,
   synthesizeKokoroAudio,
   type KokoroProgressListener,
@@ -77,6 +78,15 @@ function buildSpeechStyle(
 }
 
 const modelCache = new Map<string, GenerativeModel>();
+
+// Requests still running, keyed by audio cache key, so that playback can join a
+// prefetch of the same sentence instead of paying for it twice.
+const inFlightGemini = new Map<string, Promise<Blob>>();
+const inFlightKokoro = new Map<string, Promise<Blob>>();
+
+// Appended to the cache model name so clips made by the old WebGPU q8 path
+// are not replayed.
+const KOKORO_CACHE_MODEL = `${KOKORO_MODEL_ID}@wasm-q8`;
 
 export type TtsErrorCode =
   | "ABORTED"
@@ -394,6 +404,30 @@ async function generateWithBackoff(
   throw lastError ?? new TtsSynthesisError("UNKNOWN", "TTS synthesis failed.", false);
 }
 
+async function generateShared(
+  cacheKey: string,
+  signal: AbortSignal | undefined,
+  start: () => Promise<Blob>
+): Promise<Blob> {
+  const existing = inFlightGemini.get(cacheKey);
+  if (existing) {
+    try {
+      return await existing;
+    } catch (err) {
+      // Retry only when the other caller cancelled and this one did not.
+      const cancelledElsewhere =
+        !signal?.aborted && err instanceof TtsSynthesisError && err.code === "ABORTED";
+      if (!cancelledElsewhere) throw err;
+    }
+  }
+
+  const request = start().finally(() => {
+    if (inFlightGemini.get(cacheKey) === request) inFlightGemini.delete(cacheKey);
+  });
+  inFlightGemini.set(cacheKey, request);
+  return request;
+}
+
 async function synthesizeWithKokoroAndCache(params: {
   bookId: string;
   pageId: string;
@@ -413,7 +447,7 @@ async function synthesizeWithKokoroAndCache(params: {
     mood: segment.mood,
     text: cleanText,
     engine: "kokoro",
-    modelName: KOKORO_MODEL_ID,
+    modelName: KOKORO_CACHE_MODEL,
   });
 
   try {
@@ -431,7 +465,17 @@ async function synthesizeWithKokoroAndCache(params: {
 
   let audioBlob: Blob;
   try {
-    audioBlob = await synthesizeKokoroAudio(cleanText, voiceName, onLocalProgress);
+    let pending = inFlightKokoro.get(cacheKey);
+    if (!pending) {
+      pending = synthesizeKokoroAudio(cleanText, voiceName, onLocalProgress).finally(
+        () => inFlightKokoro.delete(cacheKey)
+      );
+      inFlightKokoro.set(cacheKey, pending);
+    } else if (onLocalProgress) {
+      // Keep reporting download progress to the caller that joined late.
+      void preloadKokoro(onLocalProgress).catch(() => {});
+    }
+    audioBlob = await pending;
   } catch (err) {
     if (signal?.aborted) {
       throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
@@ -568,7 +612,12 @@ export async function synthesizeSegmentAudio(
       },
     };
 
-    const audioBlob = await generateWithBackoff(model, textPart, signal);
+    const audioBlob = await generateShared(cacheKey, signal, () =>
+      generateWithBackoff(model, textPart, signal)
+    );
+    if (signal?.aborted) {
+      throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
+    }
 
     // Persist playable audio locally; swallow storage quota errors so playback succeeds.
     try {

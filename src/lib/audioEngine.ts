@@ -87,6 +87,38 @@ function getOrCreateContext(): AudioContext | null {
   }
 }
 
+const RESUME_TIMEOUT_MS = 1000;
+
+/**
+ * Resumes a context that is not running, including iOS Safari's "interrupted"
+ * state after a call or app switch. Bounded, because resume() can stay pending
+ * outside a user gesture. Returns whether the context is running.
+ */
+export async function resumeAudioContext(ctx: AudioContext): Promise<boolean> {
+  const isRunning = () => (ctx.state as string) === "running";
+  if (isRunning() || ctx.state === "closed") return isRunning();
+
+  let timer: number | undefined;
+  try {
+    await Promise.race([
+      ctx.resume(),
+      new Promise<void>((resolve) => {
+        timer = window.setTimeout(resolve, RESUME_TIMEOUT_MS);
+      }),
+    ]);
+  } catch {
+    // Some browsers reject resume if outside a trusted gesture.
+  } finally {
+    window.clearTimeout(timer);
+  }
+  return isRunning();
+}
+
+/** Generous upper bound for a speechSynthesis utterance that never ends. */
+export function getSpeechTimeoutMs(text: string, rate: number): number {
+  return 5000 + (text.length * 130) / Math.max(0.5, rate);
+}
+
 /**
  * Unlocks Web Audio on iOS Safari / mobile browsers.
  * Safe to call repeatedly inside click/pointer handlers.
@@ -95,13 +127,7 @@ export async function unlockAudio(): Promise<void> {
   const ctx = getOrCreateContext();
   if (!ctx) return;
 
-  if (ctx.state === "suspended") {
-    try {
-      await ctx.resume();
-    } catch {
-      // Some browsers reject resume if outside a trusted gesture.
-    }
-  }
+  await resumeAudioContext(ctx);
 
   if (!unlockedOnce && ctx.state === "running") {
     unlockedOnce = true;
@@ -768,13 +794,7 @@ export async function playSfx(
 
   const volume = Math.max(0, Math.min(1, options?.volume ?? DEFAULT_VOLUME));
 
-  if (ctx.state === "suspended") {
-    try {
-      await ctx.resume();
-    } catch {
-      return;
-    }
-  }
+  if (!(await resumeAudioContext(ctx))) return;
 
   // Fast path: decoded buffer already cached
   const cached = bufferCache.get(url);
