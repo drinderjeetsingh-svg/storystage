@@ -5,6 +5,7 @@ import {
   getUnlockedAudioContext,
   isMuted,
   playSfx,
+  primeSpeechSynthesis,
   resumeAudioContext,
   subscribeMuteChange,
   unlockAudio,
@@ -279,11 +280,11 @@ export function useStoryNarration({
   const cancelBrowserSpeech = useCallback(() => {
     clearSpeechTimer();
     const currentUtterance = utteranceRef.current;
-    if (currentUtterance) {
-      currentUtterance.onend = null;
-      currentUtterance.onerror = null;
-      utteranceRef.current = null;
-    }
+    // speechSynthesis is shared: leave a Voice Quest reply alone.
+    if (!currentUtterance) return;
+    currentUtterance.onend = null;
+    currentUtterance.onerror = null;
+    utteranceRef.current = null;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
@@ -624,6 +625,8 @@ export function useStoryNarration({
       setStatusNote(note);
 
       try {
+        // Clear anything left in the queue so this sentence starts now.
+        window.speechSynthesis.cancel();
         window.speechSynthesis.speak(utterance);
       } catch {
         stopInternal(false);
@@ -726,7 +729,15 @@ export function useStoryNarration({
             return;
           }
 
-          if (result.source === "kokoro") {
+          // A failure covered by Soft Local still counts towards the cooldown.
+          if (result.geminiError) {
+            geminiFailuresRef.current += 1;
+            if (geminiFailuresRef.current >= 2) {
+              geminiCooldownUntilRef.current = Date.now() + GEMINI_COOLDOWN_MS;
+            }
+          }
+
+          if (result.source === "kokoro" || result.geminiError) {
             setLocalVoiceProgress(null);
             setStatusNote(
               activeEngine === "gemini"
@@ -829,6 +840,7 @@ export function useStoryNarration({
 
   const togglePlayPause = useCallback(() => {
     void unlockAudio();
+    primeSpeechSynthesis();
 
     const currentStatus = statusRef.current;
     if (currentStatus === "playing" || currentStatus === "loading") {
@@ -906,6 +918,7 @@ export function useStoryNarration({
   const playFromSegment = useCallback(
     (segmentIndex: number) => {
       void unlockAudio();
+      primeSpeechSynthesis();
       startSegment(currentPageIndexRef.current, segmentIndex);
     },
     [startSegment]
@@ -918,6 +931,7 @@ export function useStoryNarration({
   const setVoiceEngine = useCallback(
     (engine: VoiceEngine) => {
       if (voiceEngineRef.current === engine) return;
+      primeSpeechSynthesis();
 
       const wasActive =
         statusRef.current === "playing" || statusRef.current === "loading";

@@ -1,5 +1,6 @@
 // src/lib/kokoroTts.ts
-import type { GenerateOptions, KokoroTTS } from "kokoro-js";
+import type { GenerateOptions } from "kokoro-js";
+import type { KokoroWorkerRequest, KokoroWorkerResponse } from "./kokoroWorker";
 
 export type KokoroVoiceId = NonNullable<GenerateOptions["voice"]>;
 export type KokoroProgressListener = (percent: number) => void;
@@ -19,17 +20,21 @@ const ALLOWED_VOICES = new Set<KokoroVoiceId>([
 ]);
 
 const DEFAULT_STORY_SPEED = 0.94;
+// A worker killed for using too much memory may never answer.
+const GENERATE_TIMEOUT_MS = 120_000;
 
-interface RawProgressEvent {
-  status?: string;
-  file?: string;
-  progress?: number;
-  loaded?: number;
-  total?: number;
+interface PendingJob {
+  resolve: (blob: Blob) => void;
+  reject: (err: Error) => void;
+  timer: number;
 }
 
-let loadedInstance: KokoroTTS | null = null;
-let loadPromise: Promise<KokoroTTS> | null = null;
+let worker: Worker | null = null;
+let modelReady = false;
+let loadPromise: Promise<void> | null = null;
+let rejectLoad: ((err: Error) => void) | null = null;
+let nextJobId = 0;
+const pendingJobs = new Map<number, PendingJob>();
 let synthesisQueue: Promise<void> = Promise.resolve();
 let maxReportedPercent = 0;
 const progressListeners = new Set<KokoroProgressListener>();
@@ -74,67 +79,76 @@ function emitProgress(percent: number): void {
   }
 }
 
-function handleTransformersProgress(event: RawProgressEvent): void {
-  // The small config files each finish at once; only the model weights are
-  // large enough for their progress to mean anything.
-  if (!event.file?.endsWith(".onnx")) return;
-  const { loaded, total } = event;
-  if (typeof loaded !== "number" || typeof total !== "number" || total <= 0) {
-    return;
-  }
-  // 100% is reserved for a model that is ready to speak.
-  emitProgress(Math.min(99, (loaded / total) * 100));
+function send(target: Worker, message: KokoroWorkerRequest): void {
+  target.postMessage(message);
 }
 
-function encodeFloat32PcmAsWav(samples: Float32Array, sampleRate: number): Blob {
-  const numChannels = 1;
-  const bitsPerSample = 16;
-  const bytesPerSample = bitsPerSample / 8;
-  const dataSize = samples.length * bytesPerSample;
-  const buffer = new ArrayBuffer(44 + dataSize);
-  const view = new DataView(buffer);
-
-  const writeAscii = (offset: number, text: string) => {
-    for (let i = 0; i < text.length; i++) {
-      view.setUint8(offset + i, text.charCodeAt(i));
-    }
-  };
-
-  writeAscii(0, "RIFF");
-  view.setUint32(4, 36 + dataSize, true);
-  writeAscii(8, "WAVE");
-  writeAscii(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, numChannels, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * numChannels * bytesPerSample, true);
-  view.setUint16(32, numChannels * bytesPerSample, true);
-  view.setUint16(34, bitsPerSample, true);
-  writeAscii(36, "data");
-  view.setUint32(40, dataSize, true);
-
-  let offset = 44;
-  for (let i = 0; i < samples.length; i++) {
-    const clamped = Math.max(-1, Math.min(1, samples[i]));
-    const pcm = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-    view.setInt16(offset, pcm, true);
-    offset += 2;
+function takeJob(id: number): PendingJob | undefined {
+  const job = pendingJobs.get(id);
+  if (job) {
+    window.clearTimeout(job.timer);
+    pendingJobs.delete(id);
   }
+  return job;
+}
 
-  return new Blob([buffer], { type: "audio/wav" });
+/** Drops a broken worker, failing whatever waited on it; the next call retries. */
+function discardWorker(reason: Error): void {
+  worker?.terminate();
+  worker = null;
+  modelReady = false;
+  rejectLoad?.(reason);
+  rejectLoad = null;
+  for (const id of [...pendingJobs.keys()]) {
+    takeJob(id)?.reject(reason);
+  }
 }
 
 export function isKokoroLoaded(): boolean {
-  return loadedInstance !== null;
+  return modelReady;
 }
 
-async function getOrLoadKokoro(
-  onProgress?: KokoroProgressListener
-): Promise<KokoroTTS> {
-  if (loadedInstance) {
+function startWorker(): Promise<void> {
+  return new Promise<void>((resolve, reject) => {
+    const next = new Worker(new URL("./kokoroWorker.ts", import.meta.url), {
+      type: "module",
+    });
+    worker = next;
+    rejectLoad = reject;
+
+    next.onmessage = (event: MessageEvent<KokoroWorkerResponse>) => {
+      const message = event.data;
+      switch (message.type) {
+        case "progress":
+          emitProgress(message.percent);
+          break;
+        case "ready":
+          modelReady = true;
+          rejectLoad = null;
+          emitProgress(100);
+          resolve();
+          break;
+        case "load-error":
+          discardWorker(new Error(message.message));
+          break;
+        case "result":
+          takeJob(message.id)?.resolve(message.blob);
+          break;
+        case "error":
+          takeJob(message.id)?.reject(new Error(message.message));
+          break;
+      }
+    };
+    next.onerror = () => discardWorker(new Error("The local voice stopped working."));
+
+    send(next, { type: "load", modelId: KOKORO_MODEL_ID });
+  });
+}
+
+async function loadKokoro(onProgress?: KokoroProgressListener): Promise<void> {
+  if (modelReady) {
     onProgress?.(100);
-    return loadedInstance;
+    return;
   }
 
   if (onProgress) {
@@ -148,25 +162,11 @@ async function getOrLoadKokoro(
     maxReportedPercent = 0;
     emitProgress(1);
 
-    loadPromise = (async () => {
-      const { KokoroTTS: KokoroTtsClass } = await import("kokoro-js");
-
-      // WASM only: kokoro-js advises fp32 (a far larger download) on WebGPU,
-      // and q8 there can load cleanly yet produce broken audio.
-      const instance = await KokoroTtsClass.from_pretrained(KOKORO_MODEL_ID, {
-        device: "wasm",
-        dtype: "q8",
-        progress_callback: (info) => {
-          handleTransformersProgress(info as RawProgressEvent);
-        },
-      });
-
-      loadedInstance = instance;
-      emitProgress(100);
-      return instance;
-    })()
+    loadPromise = startWorker()
       .catch((err) => {
-        loadedInstance = null;
+        // The download is over: let every listener take its progress bar down,
+        // including one whose sentence has already been abandoned.
+        emitProgress(100);
         maxReportedPercent = 0;
         throw err;
       })
@@ -177,7 +177,7 @@ async function getOrLoadKokoro(
   }
 
   try {
-    return await loadPromise;
+    await loadPromise;
   } finally {
     if (onProgress) {
       progressListeners.delete(onProgress);
@@ -185,10 +185,26 @@ async function getOrLoadKokoro(
   }
 }
 
+function generateInWorker(text: string, voice: KokoroVoiceId): Promise<Blob> {
+  return new Promise<Blob>((resolve, reject) => {
+    const target = worker;
+    if (!target || !modelReady) {
+      reject(new Error("Kokoro is not loaded."));
+      return;
+    }
+    const id = ++nextJobId;
+    const timer = window.setTimeout(() => {
+      discardWorker(new Error("The local voice took too long."));
+    }, GENERATE_TIMEOUT_MS);
+    pendingJobs.set(id, { resolve, reject, timer });
+    send(target, { type: "generate", id, text, voice, speed: DEFAULT_STORY_SPEED });
+  });
+}
+
 export async function preloadKokoro(
   onProgress?: KokoroProgressListener
 ): Promise<void> {
-  await getOrLoadKokoro(onProgress);
+  await loadKokoro(onProgress);
 }
 
 /**
@@ -206,7 +222,7 @@ export async function synthesizeKokoroAudio(
     throw new Error("Cannot synthesize empty text with Kokoro.");
   }
 
-  const tts = await getOrLoadKokoro(onProgress);
+  await loadKokoro(onProgress);
   const selectedVoice = normalizeVoiceId(voice);
 
   const runTask = async (): Promise<Blob> => {
@@ -214,19 +230,9 @@ export async function synthesizeKokoroAudio(
     if (isStillWanted && !isStillWanted()) {
       throw new DOMException("Speech is no longer needed.", "AbortError");
     }
-    const rawAudio = await tts.generate(cleanText, {
-      voice: selectedVoice,
-      speed: DEFAULT_STORY_SPEED,
-    });
-
-    if (typeof rawAudio.toBlob === "function") {
-      const blob = rawAudio.toBlob();
-      return blob.type === "audio/wav"
-        ? blob
-        : new Blob([blob], { type: "audio/wav" });
-    }
-
-    return encodeFloat32PcmAsWav(rawAudio.audio, rawAudio.sampling_rate);
+    // The worker may have been discarded since this job was queued.
+    await loadKokoro();
+    return generateInWorker(cleanText, selectedVoice);
   };
 
   const resultPromise = synthesisQueue.then(runTask, runTask);

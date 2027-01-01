@@ -84,6 +84,11 @@ function getVoiceSourceLabel(
         label: "Gemini Voice",
         className: "bg-indigo-50 text-indigo-700 ring-1 ring-indigo-200/70",
       };
+    case "kokoro":
+      return {
+        label: "Soft Local",
+        className: "bg-teal-50 text-teal-700 ring-1 ring-teal-200/70",
+      };
     case "browser":
       return {
         label: "Browser Voice",
@@ -145,7 +150,7 @@ export function VoiceQuestDrawer({
       id={id}
       aria-labelledby={headingId}
       data-no-swipe="true"
-      className="story-drawer-in fixed inset-x-0 bottom-0 z-40 flex max-h-[48vh] flex-col overflow-hidden rounded-t-3xl border-t border-x border-[#DFD2BE] bg-[#FFFDF9]/93 pb-[max(0.75rem,env(safe-area-inset-bottom))] text-[#2B241E] shadow-[0_-12px_40px_-14px_rgba(43,36,30,0.34)] backdrop-blur-md md:inset-x-auto md:right-5 md:bottom-5 md:w-[26rem] md:max-w-md md:max-h-[62vh] md:rounded-3xl md:border md:pb-0 md:shadow-[0_24px_60px_-20px_rgba(43,36,30,0.4)]"
+      className="story-drawer-in fixed inset-x-0 bottom-0 z-40 flex h-[max(50dvh,19rem)] flex-col overflow-hidden rounded-t-3xl border-t border-x border-[#DFD2BE] bg-[#FFFDF9]/93 pb-[max(0.75rem,env(safe-area-inset-bottom))] text-[#2B241E] shadow-[0_-12px_40px_-14px_rgba(43,36,30,0.34)] backdrop-blur-md md:inset-x-auto md:right-5 md:bottom-5 md:w-[26rem] md:max-w-md md:h-auto md:max-h-[62vh] md:rounded-3xl md:border md:pb-0 md:shadow-[0_24px_60px_-20px_rgba(43,36,30,0.4)]"
     >
       {/* Header */}
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[#EFE7D9] bg-[#FAF4E9]/85 px-4 py-2.5">
@@ -299,7 +304,8 @@ export function VoiceQuestDrawer({
         {followUpChoices.length > 0 && (
           <div
             aria-label="Suggested story questions"
-            className="flex flex-wrap gap-1.5"
+            // One swipeable row on phones, so the conversation keeps its height.
+            className="flex gap-1.5 overflow-x-auto pb-0.5 md:flex-wrap md:overflow-visible md:pb-0"
           >
             {followUpChoices.map((choice) => (
               <button
@@ -307,7 +313,7 @@ export function VoiceQuestDrawer({
                 type="button"
                 disabled={isBusy}
                 onClick={() => onSubmitText(choice)}
-                className="story-touch-target inline-flex max-w-full items-center gap-1 rounded-full border border-amber-200/90 bg-white px-2.5 py-1 text-left text-[11px] font-semibold text-[#3C3228] shadow-2xs transition hover:border-amber-400 hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-amber-500"
+                className="story-touch-target inline-flex max-w-full shrink-0 items-center gap-1 rounded-full border border-amber-200/90 bg-white px-2.5 py-1 text-left text-[11px] font-semibold text-[#3C3228] shadow-2xs transition hover:border-amber-400 hover:bg-amber-50 disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-amber-500"
               >
                 <Sparkles
                   className="h-3 w-3 shrink-0 text-amber-500"

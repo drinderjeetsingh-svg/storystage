@@ -69,12 +69,16 @@ async function analyzePageWithSingleRotationPass(
   pageId: string,
   imageBlob: Blob,
   onRotating?: () => void,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  onRetryWait?: (delayMs: number) => void
 ): Promise<{
   analysis: PageAnalysisResult;
   rotatedImage?: PreparedImage;
 }> {
-  const initialAnalysis = await runStageAAnalyzePage(imageBlob, { signal });
+  const initialAnalysis = await runStageAAnalyzePage(imageBlob, {
+    signal,
+    onRetryWait,
+  });
 
   if (initialAnalysis.rotationFixDegrees === 0) {
     return { analysis: initialAnalysis };
@@ -89,7 +93,10 @@ async function analyzePageWithSingleRotationPass(
   );
 
   // Re-run Stage A exactly once so bounding boxes match the upright image.
-  const uprightRaw = await runStageAAnalyzePage(rotatedImage.blob, { signal });
+  const uprightRaw = await runStageAAnalyzePage(rotatedImage.blob, {
+    signal,
+    onRetryWait,
+  });
   const uprightAnalysis: PageAnalysisResult = {
     ...uprightRaw,
     rotationFixDegrees: 0,
@@ -98,6 +105,17 @@ async function analyzePageWithSingleRotationPass(
   await savePageAnalysis(pageId, uprightAnalysis, rotatedImage);
   return { analysis: uprightAnalysis, rotatedImage };
 }
+
+/** Failures that would repeat on the next page: quota, network or access. */
+function isServiceError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === "AppCheckTokenError") return true;
+  return /429|RESOURCE_EXHAUSTED|503|UNAVAILABLE|PERMISSION_DENIED|failed to fetch|load failed|network|error fetching/i.test(
+    err.message
+  );
+}
+
+const MAX_SERVICE_FAILURES_IN_A_ROW = 2;
 
 function buildFinalOrder(
   order: BookOrderResult,
@@ -325,6 +343,8 @@ export async function importAndProcessBook(
   let errorCount = 0;
   const readyMap = new Map<string, PageAnalysisResult>();
   let aborted = false;
+  let serviceFailuresInARow = 0;
+  let halted = false;
 
   for (let i = 0; i < pages.length; i++) {
     if (signal?.aborted) {
@@ -355,12 +375,22 @@ export async function importAndProcessBook(
             message: `Rotating page ${i + 1} upright and re-scanning...`,
           });
         },
-        signal
+        signal,
+        (delayMs) => {
+          emit({
+            phase: "analyzing",
+            bookId,
+            current: i + 1,
+            total: pages.length,
+            message: `Gemini is busy. Retrying page ${i + 1} in ${Math.round(delayMs / 1000)}s...`,
+          });
+        }
       );
 
       if (!rotatedImage) {
         await savePageAnalysis(page.id, analysis);
       }
+      serviceFailuresInARow = 0;
 
       readyMap.set(page.id, analysis);
       readyCount++;
@@ -374,6 +404,19 @@ export async function importAndProcessBook(
       await updatePageStatus(page.id, "error", msg);
       warnings.push(`Page ${i + 1} (${page.originalFilename}): ${msg}`);
       errorCount++;
+
+      serviceFailuresInARow = isServiceError(err) ? serviceFailuresInARow + 1 : 0;
+      if (
+        serviceFailuresInARow >= MAX_SERVICE_FAILURES_IN_A_ROW &&
+        i < pages.length - 1
+      ) {
+        // Leave the rest "pending" so they can be read later from Review.
+        halted = true;
+        warnings.push(
+          `Stopped reading after repeated errors. ${pages.length - i - 1} page(s) are saved but not read yet.`
+        );
+        break;
+      }
     }
   }
 
@@ -390,7 +433,7 @@ export async function importAndProcessBook(
 
   // Phase 4: Stage B Auto-Ordering
   const readyPages = pages.filter((p) => readyMap.has(p.id));
-  if (readyPages.length >= 2 && !signal?.aborted) {
+  if (readyPages.length >= 2 && !halted && !signal?.aborted) {
     emit({
       phase: "ordering",
       bookId,
@@ -432,8 +475,9 @@ export async function importAndProcessBook(
     bookId,
     current: pages.length,
     total: pages.length,
-    message:
-      errorCount > 0
+    message: halted
+      ? `Saved ${pages.length} pages. Read the rest from Review when Gemini is available.`
+      : errorCount > 0
         ? `Ready with ${readyCount} analyzed page(s) and ${errorCount} to retry.`
         : `All ${readyCount} page${readyCount === 1 ? "" : "s"} ready to review!`,
   });
@@ -441,7 +485,28 @@ export async function importAndProcessBook(
   return { bookId, readyCount, errorCount };
 }
 
-export async function retrySinglePageAnalysis(
+const activeRetries = new Map<string, Promise<PageRecord>>();
+
+/** A retry that is still running, even if the view that started it has closed. */
+export function getActiveRetry(pageId: string): Promise<PageRecord> | undefined {
+  return activeRetries.get(pageId);
+}
+
+export function retrySinglePageAnalysis(
+  bookId: string,
+  pageId: string
+): Promise<PageRecord> {
+  const running = activeRetries.get(pageId);
+  if (running) return running;
+
+  const retry = analyzeSavedPage(bookId, pageId).finally(() => {
+    activeRetries.delete(pageId);
+  });
+  activeRetries.set(pageId, retry);
+  return retry;
+}
+
+async function analyzeSavedPage(
   bookId: string,
   pageId: string
 ): Promise<PageRecord> {
@@ -462,7 +527,9 @@ export async function retrySinglePageAnalysis(
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Retry failed";
-    await updatePageStatus(pageId, "error", msg);
+    // A page that was already read keeps that reading and stays usable.
+    if (page.analysis) await updatePageStatus(pageId, "ready");
+    else await updatePageStatus(pageId, "error", msg);
     throw err;
   }
 
@@ -479,8 +546,7 @@ export async function rerunAutoOrderForBook(
   if (!bundle) throw new Error(`Book not found: ${bookId}`);
 
   const readyPages = bundle.pages.filter(
-    (p): p is PageRecord & { analysis: PageAnalysisResult } =>
-      p.status === "ready" && p.analysis !== null
+    (p): p is PageRecord & { analysis: PageAnalysisResult } => p.analysis !== null
   );
 
   if (readyPages.length < 2) return null;

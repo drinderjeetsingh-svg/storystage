@@ -19,6 +19,7 @@ interface ImportModalOrPanelProps {
   mode?: "panel" | "modal";
   onClose?: () => void;
   onImportComplete: (bookId: string) => void;
+  onImportFailed?: (message: string) => void;
 }
 
 const PHASE_LABELS: Record<ImportProgress["phase"], string> = {
@@ -36,10 +37,12 @@ export function ImportModalOrPanel({
   mode = "panel",
   onClose,
   onImportComplete,
+  onImportFailed,
 }: ImportModalOrPanelProps) {
   const photoInputRef = useRef<HTMLInputElement | null>(null);
   const pdfInputRef = useRef<HTMLInputElement | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const unmountedRef = useRef(false);
 
   const [isDragging, setIsDragging] = useState(false);
   const [isRunning, setIsRunning] = useState(false);
@@ -49,6 +52,16 @@ export function ImportModalOrPanel({
   // A finished import whose warnings are still waiting to be read.
   const [savedBookId, setSavedBookId] = useState<string | null>(null);
   const isLocked = isRunning || savedBookId !== null;
+
+  // Without the importer on screen there is no way to follow or cancel an
+  // import, so stop it. Pages already saved stay on the bookshelf.
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      abortRef.current?.abort();
+    };
+  }, []);
 
   // A file dropped outside the dropzone, or while busy, would otherwise make the
   // browser open it and abandon the import.
@@ -92,7 +105,7 @@ export function ImportModalOrPanel({
         },
       });
 
-      if (result.bookId) {
+      if (result.bookId && !unmountedRef.current) {
         // Leaving now would unmount the importer before warnings can be read.
         if (warningCount > 0) setSavedBookId(result.bookId);
         else onImportComplete(result.bookId);
@@ -100,6 +113,7 @@ export function ImportModalOrPanel({
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Could not import this book.";
       setErrorMessage(msg);
+      onImportFailed?.(msg);
       setProgress((prev) => ({
         phase: "error",
         current: prev?.current ?? 0,

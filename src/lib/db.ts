@@ -61,6 +61,10 @@ let dbPromise: Promise<IDBPDatabase<StoryStageDB>> | null = null;
 export function getDb(): Promise<IDBPDatabase<StoryStageDB>> {
   if (!dbPromise) {
     dbPromise = openDB<StoryStageDB>(DB_NAME, DB_VERSION, {
+      // Safari can drop the connection; open a new one on the next call.
+      terminated() {
+        dbPromise = null;
+      },
       upgrade(db) {
         const bookStore = db.createObjectStore("books", { keyPath: "id" });
         bookStore.createIndex("by-updated", "updatedAt");
@@ -73,6 +77,10 @@ export function getDb(): Promise<IDBPDatabase<StoryStageDB>> {
         });
         audioStore.createIndex("by-book", "bookId");
       },
+    }).catch((err) => {
+      // Don't cache a failed open.
+      dbPromise = null;
+      throw err;
     });
   }
   return dbPromise;
@@ -224,9 +232,12 @@ export async function updateManualBookOrder(
   if (!book) throw new Error(`Book not found: ${bookId}`);
 
   const trimmedTitle = title?.trim();
+  const reordered = orderedPageIds.join() !== book.orderedPageIds.join();
   await db.put("books", {
     ...book,
     ...(trimmedTitle ? { title: trimmedTitle } : {}),
+    // Gemini's sort confidence no longer describes a hand-arranged order.
+    ...(reordered ? { orderingConfidence: 0 } : {}),
     orderedPageIds,
     updatedAt: Date.now(),
   });
@@ -257,7 +268,9 @@ export async function resetInterruptedPages(): Promise<void> {
   let cursor = await tx.store.openCursor();
   while (cursor) {
     if (cursor.value.status === "analyzing") {
-      await cursor.update({ ...cursor.value, status: "pending" });
+      // An interrupted re-analysis leaves the earlier reading in place.
+      const status = cursor.value.analysis ? "ready" : "pending";
+      await cursor.update({ ...cursor.value, status });
     }
     cursor = await cursor.continue();
   }

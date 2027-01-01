@@ -147,6 +147,29 @@ export async function unlockAudio(): Promise<void> {
   }
 }
 
+let speechPrimed = false;
+
+/**
+ * iOS Safari only lets speechSynthesis start from a tap until it has spoken
+ * once. The backup voice is needed after a failed request, long after the tap,
+ * so call this from tap handlers to speak a silent utterance first.
+ */
+export function primeSpeechSynthesis(): void {
+  if (speechPrimed || typeof window === "undefined") return;
+  if (!("speechSynthesis" in window)) return;
+  try {
+    const synth = window.speechSynthesis;
+    if (!synth.speaking && !synth.pending) {
+      const silent = new SpeechSynthesisUtterance(" ");
+      silent.volume = 0;
+      synth.speak(silent);
+    }
+    speechPrimed = true;
+  } catch {
+    // Try again on the next tap
+  }
+}
+
 /**
  * Returns the shared unlocked AudioContext so narration and SFX stay on the
  * same iOS Safari audio graph. Returns null only if Web Audio is unavailable.

@@ -148,6 +148,15 @@ export function BookshelfView({
     onOpenBook(bookId);
   }
 
+  // The empty-shelf importer is replaced once a book appears, so a failure that
+  // happened after saving has to be reported here.
+  async function handlePanelImportFailed(message: string) {
+    const books = await listLocalBooks().catch(() => []);
+    if (books.length === 0) return;
+    await refreshBooks();
+    setError(message);
+  }
+
   return (
     <div className="space-y-8">
       {/* Bookshelf Header */}
@@ -245,7 +254,11 @@ export function BookshelfView({
             </div>
           </div>
 
-          <ImportModalOrPanel mode="panel" onImportComplete={handleImportComplete} />
+          <ImportModalOrPanel
+            mode="panel"
+            onImportComplete={handleImportComplete}
+            onImportFailed={(message) => void handlePanelImportFailed(message)}
+          />
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3">
@@ -367,7 +380,11 @@ export function BookshelfView({
       {showImportModal && (
         <ImportModalOrPanel
           mode="modal"
-          onClose={() => setShowImportModal(false)}
+          // A failed or cancelled import may still have saved a book.
+          onClose={() => {
+            setShowImportModal(false);
+            void refreshBooks();
+          }}
           onImportComplete={handleImportComplete}
         />
       )}

@@ -96,11 +96,18 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
+// A child is waiting on a Voice Quest turn, so give up quickly.
+const QUICK_RETRY_DELAYS_MS = [900, 1800];
+// Importing can wait out a per-minute quota window.
+const PATIENT_RETRY_DELAYS_MS = [5_000, 15_000, 30_000];
+
 async function withBackoff<T>(
   fn: () => Promise<T>,
-  maxAttempts = 3,
-  signal?: AbortSignal
+  delaysMs: number[],
+  signal?: AbortSignal,
+  onWait?: (delayMs: number) => void
 ): Promise<T> {
+  const maxAttempts = delaysMs.length + 1;
   let lastError: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     if (signal?.aborted) {
@@ -118,7 +125,8 @@ async function withBackoff<T>(
         msg.includes("503") ||
         msg.includes("UNAVAILABLE");
       if (!isRetryable || attempt === maxAttempts - 1) throw err;
-      const delayMs = 900 * Math.pow(2, attempt) + Math.random() * 400;
+      const delayMs = delaysMs[attempt] + Math.random() * 400;
+      onWait?.(delayMs);
       await sleepWithAbort(delayMs, signal);
     }
   }
@@ -129,11 +137,11 @@ async function withBackoff<T>(
 
 export async function runStageAAnalyzePage(
   jpegBlob: Blob,
-  options?: { signal?: AbortSignal }
+  options?: { signal?: AbortSignal; onRetryWait?: (delayMs: number) => void }
 ): Promise<PageAnalysisResult> {
   const signal = options?.signal;
   signal?.throwIfAborted();
-  await assertAppCheckReady();
+  await assertAppCheckReady(signal);
   const base64 = await blobToBase64(jpegBlob);
 
   const model = getGenerativeModel(ai, {
@@ -164,7 +172,7 @@ export async function runStageAAnalyzePage(
       ...parsed,
       hotspots: sanitizeHotspots(parsed.hotspots),
     };
-  }, 3, signal);
+  }, PATIENT_RETRY_DELAYS_MS, signal, options?.onRetryWait);
 
   try {
     return await analyze();
@@ -196,7 +204,7 @@ export async function runStageBOrderPages(
   if (pages.length > MAX_PAGES_PER_BOOK) {
     throw new Error(`MVP supports up to ${MAX_PAGES_PER_BOOK} pages per book.`);
   }
-  await assertAppCheckReady();
+  await assertAppCheckReady(signal);
 
   const model = getGenerativeModel(ai, {
     model: GEMINI_MODEL,
@@ -230,7 +238,7 @@ export async function runStageBOrderPages(
     }
 
     return { ...parsed, orderedPageIds: deduped };
-  }, 3, signal);
+  }, QUICK_RETRY_DELAYS_MS, signal);
 }
 
 // ---------- Stage C: Voice Quest (Audio or Text Turn) ----------
@@ -255,7 +263,7 @@ export async function runStageCVoiceQuest(
   if (signal?.aborted) {
     throw new DOMException("Request aborted.", "AbortError");
   }
-  await assertAppCheckReady();
+  await assertAppCheckReady(signal);
   if (signal?.aborted) {
     throw new DOMException("Request aborted.", "AbortError");
   }
@@ -320,7 +328,7 @@ export async function runStageCVoiceQuest(
         followUpChoices: parsed.followUpChoices.slice(0, 2),
       };
     },
-    3,
+    QUICK_RETRY_DELAYS_MS,
     signal
   );
 }

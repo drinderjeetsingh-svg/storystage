@@ -5,6 +5,7 @@ import {
   getUnlockedAudioContext,
   isMuted,
   playSfx,
+  primeSpeechSynthesis,
   resumeAudioContext,
   subscribeMuteChange,
   unlockAudio,
@@ -40,7 +41,7 @@ export interface QuestMessage {
   speakerName?: string;
   mood?: QuestTurnResult["mood"];
   actionBadges?: string[];
-  voiceSource?: "gemini" | "browser" | "silent";
+  voiceSource?: "gemini" | "kokoro" | "browser" | "silent";
   rawResult?: QuestTurnResult;
   createdAt: number;
 }
@@ -123,24 +124,22 @@ function formatSfxBadge(tag: SfxTag): string | null {
   return `Played ${tag.replace(/_/g, " ")}`;
 }
 
-function cleanHotspotName(label: string): string {
-  return label.replace(/^(the|a|an)\s+/i, "").trim() || label.trim();
-}
-
+// Labels can be names, plurals or things ("Mrs. Rabbit", "Friendly Sparrows",
+// "Woven Basket"), so the wording must not add an article or a verb to agree.
 function buildStarterPrompts(page: PageRecord | undefined): string[] {
   const hotspots = page?.analysis?.hotspots ?? [];
   const prompts: string[] = [];
 
   if (hotspots[0]) {
-    prompts.push(`Where is the ${cleanHotspotName(hotspots[0].label)} hiding?`);
+    prompts.push(`Can you show me: ${hotspots[0].label.trim()}?`);
   }
 
   if (hotspots[1]) {
-    const secondName = cleanHotspotName(hotspots[1].label);
+    const secondName = hotspots[1].label.trim();
     if (hotspots[1].sfxTag !== "none") {
-      prompts.push(`What sound does the ${secondName} make?`);
+      prompts.push(`Play the sound for: ${secondName}`);
     } else {
-      prompts.push(`Tell me about the ${secondName}!`);
+      prompts.push(`Tell me about: ${secondName}`);
     }
   }
 
@@ -215,7 +214,8 @@ function createMessageId(): string {
 interface QuestSessionState {
   bookId: string;
   messages: QuestMessage[];
-  followUpChoices: string[] | null;
+  // Suggestions belong to the page that was showing when they were made.
+  followUp: { pageId: string; choices: string[] } | null;
   errorMessage: string | null;
 }
 
@@ -235,7 +235,7 @@ export function useVoiceQuest({
   const [session, setSession] = useState<QuestSessionState>(() => ({
     bookId,
     messages: [],
-    followUpChoices: null,
+    followUp: null,
     errorMessage: null,
   }));
 
@@ -297,7 +297,7 @@ export function useVoiceQuest({
       return {
         bookId: activeBookId,
         messages: [...base, msg].slice(-MAX_MESSAGES),
-        followUpChoices: prev.bookId === activeBookId ? prev.followUpChoices : null,
+        followUp: prev.bookId === activeBookId ? prev.followUp : null,
         errorMessage: prev.bookId === activeBookId ? prev.errorMessage : null,
       };
     });
@@ -319,12 +319,12 @@ export function useVoiceQuest({
     []
   );
 
-  const setSessionChoices = useCallback((choices: string[] | null) => {
+  const setSessionChoices = useCallback((followUp: QuestSessionState["followUp"]) => {
     const activeBookId = bookIdRef.current;
     setSession((prev) => ({
       bookId: activeBookId,
       messages: prev.bookId === activeBookId ? prev.messages : [],
-      followUpChoices: choices,
+      followUp,
       errorMessage: prev.bookId === activeBookId ? prev.errorMessage : null,
     }));
   }, []);
@@ -334,7 +334,7 @@ export function useVoiceQuest({
     setSession((prev) => ({
       bookId: activeBookId,
       messages: prev.bookId === activeBookId ? prev.messages : [],
-      followUpChoices: prev.bookId === activeBookId ? prev.followUpChoices : null,
+      followUp: prev.bookId === activeBookId ? prev.followUp : null,
       errorMessage,
     }));
   }, []);
@@ -403,11 +403,11 @@ export function useVoiceQuest({
   const cancelBrowserSpeech = useCallback(() => {
     clearSpeechTimer();
     const currentUtterance = utteranceRef.current;
-    if (currentUtterance) {
-      currentUtterance.onend = null;
-      currentUtterance.onerror = null;
-      utteranceRef.current = null;
-    }
+    // speechSynthesis is shared: leave story narration alone.
+    if (!currentUtterance) return;
+    currentUtterance.onend = null;
+    currentUtterance.onerror = null;
+    utteranceRef.current = null;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       try {
         window.speechSynthesis.cancel();
@@ -550,6 +550,7 @@ export function useVoiceQuest({
       setStatusSynced("speaking");
 
       try {
+        window.speechSynthesis.cancel();
         window.speechSynthesis.speak(utterance);
         // Some browsers drop an utterance without ever firing end or error.
         speechTimerRef.current = window.setTimeout(() => {
@@ -596,7 +597,7 @@ export function useVoiceQuest({
       }
 
       try {
-        const { blob } = await synthesizeQuestReplyAudio({
+        const { blob, source } = await synthesizeQuestReplyAudio({
           text,
           speakerName,
           mood,
@@ -665,7 +666,7 @@ export function useVoiceQuest({
           }
         };
 
-        updateMessage(messageId, { voiceSource: "gemini" });
+        updateMessage(messageId, { voiceSource: source });
         setStatusSynced("speaking");
         src.start(0);
       } catch (err) {
@@ -807,7 +808,14 @@ export function useVoiceQuest({
           createdAt: Date.now(),
         });
 
-        setSessionChoices(result.followUpChoices.slice(0, 2));
+        // After a jump the ref still holds the old index, so read the target.
+        const replyPage =
+          pagesRef.current[didJump ? result.jumpToPageIndex : currentPageIndexRef.current];
+        setSessionChoices(
+          replyPage
+            ? { pageId: replyPage.id, choices: result.followUpChoices.slice(0, 2) }
+            : null
+        );
 
         await speakGuideReply({
           runId,
@@ -867,6 +875,7 @@ export function useVoiceQuest({
     async (prompt: string) => {
       const cleaned = prompt.trim();
       if (!cleaned) return;
+      primeSpeechSynthesis();
       await executeTurn({ textPrompt: cleaned });
     },
     [executeTurn]
@@ -875,6 +884,7 @@ export function useVoiceQuest({
   const stopRecordingAndSubmit = useCallback(async () => {
     void unlockAudio();
     if (statusRef.current !== "recording") return;
+    primeSpeechSynthesis();
 
     clearRecordingInterval();
     const recorder = getRecorder();
@@ -912,6 +922,7 @@ export function useVoiceQuest({
 
   const startRecording = useCallback(async () => {
     void unlockAudio();
+    primeSpeechSynthesis();
     onBeforeStartAudioRef.current();
     abortActiveRequest();
     clearSfxTimer();
@@ -988,6 +999,7 @@ export function useVoiceQuest({
     async (msg: QuestMessage) => {
       if (msg.role !== "guide" || !msg.text.trim()) return;
       void unlockAudio();
+      primeSpeechSynthesis();
       const ctxPromise = getUnlockedAudioContext();
 
       onBeforeStartAudioRef.current();
@@ -1091,10 +1103,12 @@ export function useVoiceQuest({
   }, [stopAudio]);
 
   const messages = session.bookId === bookId ? session.messages : [];
-  const modelChoices = session.bookId === bookId ? session.followUpChoices : null;
+  const followUp = session.bookId === bookId ? session.followUp : null;
   const errorMessage = session.bookId === bookId ? session.errorMessage : null;
 
   const activePage = pages[currentPageIndex];
+  const modelChoices =
+    followUp && followUp.pageId === activePage?.id ? followUp.choices : null;
   const starterPrompts = useMemo(
     () => buildStarterPrompts(activePage),
     [activePage]

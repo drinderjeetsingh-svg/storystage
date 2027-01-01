@@ -133,6 +133,8 @@ export interface SynthesizeSegmentResult {
   source: "gemini" | "kokoro" | "cache";
   voiceName: string;
   cachedEngine?: VoiceEngine;
+  /** Set when Gemini failed and Soft Local covered for it. */
+  geminiError?: TtsSynthesisError;
 }
 
 function fnv1aHashHex(input: string): string {
@@ -610,7 +612,7 @@ export async function synthesizeSegmentAudio(
   }
 
   try {
-    await assertAppCheckReady();
+    await assertAppCheckReady(signal);
 
     if (signal?.aborted) {
       throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
@@ -659,7 +661,7 @@ export async function synthesizeSegmentAudio(
     // If Kokoro is already loaded in memory, use it seamlessly before browser speechSynthesis.
     if (isKokoroLoaded()) {
       try {
-        return await synthesizeWithKokoroAndCache({
+        const local = await synthesizeWithKokoroAndCache({
           bookId,
           pageId,
           segmentIndex,
@@ -667,6 +669,7 @@ export async function synthesizeSegmentAudio(
           cleanText,
           signal,
         });
+        return { ...local, geminiError: classifyError(err, signal) };
       } catch {
         // Fall through to original Gemini error so browser speech fallback can engage
       }
@@ -685,28 +688,18 @@ export interface SynthesizeQuestReplyParams {
 }
 
 /**
- * Synthesizes an ephemeral Voice Quest reply using the same Gemini TTS model,
- * deterministic voice picker, mood style hints, WAV normalization, and
- * abortable backoff — without writing clips into persistent IndexedDB cache.
+ * Synthesizes an ephemeral Voice Quest reply with the preferred narration
+ * engine, without writing clips into the persistent IndexedDB cache. Soft Local
+ * that has not downloaded yet throws, so the browser voice can answer at once.
  */
 export async function synthesizeQuestReplyAudio(
   params: SynthesizeQuestReplyParams
-): Promise<{ blob: Blob; voiceName: string }> {
+): Promise<{ blob: Blob; voiceName: string; source: VoiceEngine }> {
   const { text, speakerName, mood, signal } = params;
   const cleanText = text.trim();
   if (!cleanText) {
     throw new TtsSynthesisError("EMPTY_AUDIO", "Reply has no text to speak.", false);
   }
-
-  if (signal?.aborted) {
-    throw new TtsSynthesisError("ABORTED", "Voice Quest reply cancelled.", false);
-  }
-
-  if (typeof navigator !== "undefined" && !navigator.onLine) {
-    throw new TtsSynthesisError("OFFLINE", "Device is offline.", false);
-  }
-
-  await assertAppCheckReady();
 
   if (signal?.aborted) {
     throw new TtsSynthesisError("ABORTED", "Voice Quest reply cancelled.", false);
@@ -719,6 +712,34 @@ export async function synthesizeQuestReplyAudio(
     normalizedSpeaker === "story guide"
       ? "narrator"
       : "character";
+
+  if (getVoiceEnginePreference() === "kokoro") {
+    if (!isKokoroLoaded()) {
+      void preloadKokoro().catch(() => {});
+      throw new TtsSynthesisError("UNAVAILABLE", "Soft Local is not ready yet.", false);
+    }
+    const localVoice = resolveKokoroVoice({
+      speakerRole,
+      speakerName: speakerName.trim() || "Story Guide",
+    });
+    const blob = await synthesizeKokoroAudio(
+      cleanText,
+      localVoice,
+      undefined,
+      () => !signal?.aborted
+    );
+    return { blob, voiceName: localVoice, source: "kokoro" };
+  }
+
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    throw new TtsSynthesisError("OFFLINE", "Device is offline.", false);
+  }
+
+  await assertAppCheckReady(signal);
+
+  if (signal?.aborted) {
+    throw new TtsSynthesisError("ABORTED", "Voice Quest reply cancelled.", false);
+  }
 
   const voiceName = resolveVoiceName({
     speakerRole,
@@ -735,5 +756,5 @@ export async function synthesizeQuestReplyAudio(
   };
 
   const audioBlob = await generateWithBackoff(model, textPart, signal);
-  return { blob: audioBlob, voiceName };
+  return { blob: audioBlob, voiceName, source: "gemini" };
 }

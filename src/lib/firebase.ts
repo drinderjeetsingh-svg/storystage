@@ -117,7 +117,21 @@ function formatAppCheckErrorMessage(err: unknown): string {
   return `App Check failed to mint a verification token: ${rawMessage}`;
 }
 
-export async function assertAppCheckReady(): Promise<void> {
+/** Rejects as soon as the signal aborts, leaving the work to finish unheard. */
+function untilAborted<T>(work: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () =>
+      reject(new DOMException("Request aborted.", "AbortError"));
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+    work.then(resolve, reject).finally(() => {
+      signal.removeEventListener("abort", onAbort);
+    });
+  });
+}
+
+export async function assertAppCheckReady(signal?: AbortSignal): Promise<void> {
   if (!appCheckInstance) {
     throw new AppCheckTokenError(
       "App Check is not configured (missing reCAPTCHA site key)."
@@ -125,8 +139,10 @@ export async function assertAppCheckReady(): Promise<void> {
   }
 
   try {
-    await getToken(appCheckInstance, false);
+    // With reCAPTCHA blocked this can take a minute, so let Cancel cut it short.
+    await untilAborted(getToken(appCheckInstance, false), signal);
   } catch (err) {
+    if (signal?.aborted) throw err;
     console.error("[StoryStage AppCheck]", err);
     throw new AppCheckTokenError(formatAppCheckErrorMessage(err), err);
   }

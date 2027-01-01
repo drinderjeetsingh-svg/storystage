@@ -254,6 +254,14 @@ export function StoryPlayerView({
     [currentIndex, narration, pages.length, performPageFlip, voiceQuest]
   );
 
+  // On phones the drawer covers the lower half, so bring the artwork into the
+  // space above it.
+  useEffect(() => {
+    if (voiceQuest.isOpen && window.matchMedia("(max-width: 767px)").matches) {
+      window.scrollTo({ top: 0 });
+    }
+  }, [voiceQuest.isOpen]);
+
   // Switching voices starts no audio by itself, so only a spoken reply has to
   // yield; a question being recorded or answered carries on.
   function stopQuestSpeech() {
@@ -526,7 +534,11 @@ export function StoryPlayerView({
       </header>
 
       {/* Center 3D Flip Stage */}
-      <main className="relative flex flex-1 flex-col items-center justify-center px-2 py-4 sm:px-6">
+      <main
+        className={`relative flex flex-1 flex-col items-center px-2 py-4 sm:px-6 ${
+          voiceQuest.isOpen ? "justify-start md:justify-center" : "justify-center"
+        }`}
+      >
         <div className="relative flex w-full max-w-6xl items-center justify-center gap-2 sm:gap-5">
           {/* Left Page Turn */}
           <button
@@ -550,9 +562,15 @@ export function StoryPlayerView({
                 showHints={showHints}
                 highlightedHotspotId={voiceQuest.highlightedHotspotId}
                 maxHeightClassName={
-                  captionExpanded
-                    ? "max-h-[54vh] sm:max-h-[60vh]"
-                    : "max-h-[68vh] sm:max-h-[76vh]"
+                  // Below md the open drawer is max(50dvh, 19rem) tall; the
+                  // other 5.5rem is the toolbar above the artwork.
+                  voiceQuest.isOpen
+                    ? captionExpanded
+                      ? "max-h-[calc(100dvh-max(50dvh,19rem)-5.5rem)] md:max-h-[60vh]"
+                      : "max-h-[calc(100dvh-max(50dvh,19rem)-5.5rem)] md:max-h-[76vh]"
+                    : captionExpanded
+                      ? "max-h-[54vh] sm:max-h-[60vh]"
+                      : "max-h-[68vh] sm:max-h-[76vh]"
                 }
               />
             </div>

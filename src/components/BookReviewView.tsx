@@ -19,6 +19,7 @@ import {
   Wand2,
 } from "lucide-react";
 import {
+  getActiveRetry,
   rerunAutoOrderForBook,
   retrySinglePageAnalysis,
 } from "../lib/bookPipeline";
@@ -139,6 +140,29 @@ export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewPr
     };
   }, [bookId]);
 
+  // A retry started before this view was reopened is still running: reload
+  // when it settles.
+  const analyzingIds = pages
+    .filter((p) => p.status === "analyzing")
+    .map((p) => p.id)
+    .join();
+  useEffect(() => {
+    // The view that started a retry refreshes by itself.
+    if (!analyzingIds || retryingPageId) return;
+    const running = analyzingIds
+      .split(",")
+      .flatMap((id) => getActiveRetry(id) ?? []);
+    if (running.length === 0) return;
+
+    let cancelled = false;
+    void Promise.allSettled(running).then(() => {
+      if (!cancelled) void refreshBook();
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [analyzingIds, retryingPageId, refreshBook]);
+
   const activePage = pages.find((p) => p.id === activePageId) ?? pages[0] ?? null;
   const selectedHotspot =
     activePage && selectedHotspotState?.pageId === activePage.id
@@ -175,7 +199,9 @@ export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewPr
     setPages(nextPages);
     const nextIds = nextPages.map((p) => p.id);
     setBook((prev) =>
-      prev ? { ...prev, orderedPageIds: nextIds, updatedAt: Date.now() } : prev
+      prev
+        ? { ...prev, orderedPageIds: nextIds, orderingConfidence: 0, updatedAt: Date.now() }
+        : prev
     );
     try {
       await updateManualBookOrder(book.id, nextIds);
@@ -590,7 +616,7 @@ export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewPr
                 <button
                   type="button"
                   onClick={() => void handleRetryPage(activePage.id)}
-                  disabled={Boolean(retryingPageId)}
+                  disabled={Boolean(retryingPageId) || activePage.status === "analyzing"}
                   className="inline-flex items-center gap-1.5 rounded-full border border-[#D8CAB3] bg-white px-3 py-1.5 text-xs font-semibold text-[#3C3228] hover:bg-[#FAF6EF] disabled:opacity-50"
                 >
                   {retryingPageId === activePage.id ? (
