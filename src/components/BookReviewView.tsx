@@ -1,5 +1,5 @@
 // src/components/BookReviewView.tsx
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -73,6 +73,7 @@ export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewPr
 
   const [isEditingTitle, setIsEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
+  const titleSavedRef = useRef(false);
   const [isResorting, setIsResorting] = useState(false);
   const [retryingPageId, setRetryingPageId] = useState<string | null>(null);
   const [draggedPageId, setDraggedPageId] = useState<string | null>(null);
@@ -174,7 +175,8 @@ export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewPr
   const readyCount = pages.filter((p) => p.status === "ready").length;
 
   async function saveTitle() {
-    if (!book) return;
+    if (!book || titleSavedRef.current) return;
+    titleSavedRef.current = true;
     const trimmed = titleDraft.trim();
     setIsEditingTitle(false);
     if (!trimmed || trimmed === book.title) {
@@ -358,6 +360,7 @@ export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewPr
                 <button
                   type="button"
                   onClick={() => {
+                    titleSavedRef.current = false;
                     setTitleDraft(book.title);
                     setIsEditingTitle(true);
                   }}

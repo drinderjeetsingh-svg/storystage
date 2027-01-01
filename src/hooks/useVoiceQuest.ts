@@ -947,6 +947,9 @@ export function useVoiceQuest({
         onAutoStop: () => autoStopHandlerRef.current?.(),
         onError: (err) => {
           if (runId !== runIdRef.current) return;
+          // Invalidate this startRecording() run so it cannot overwrite "error"
+          // with "recording" if it resumes after the interruption fires.
+          runIdRef.current += 1;
           clearRecordingInterval();
           setRecordingElapsedMs(0);
           setSessionError(err.message);

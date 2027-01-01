@@ -551,9 +551,13 @@ async function analyzeSavedPage(
   } catch (err) {
     const msg = err instanceof Error ? err.message : "Retry failed";
     // A page that was already read keeps that reading and stays usable.
-    if (page.analysis) await updatePageStatus(pageId, "ready");
-    else if (signal.aborted) await updatePageStatus(pageId, "pending");
-    else await updatePageStatus(pageId, "error", msg);
+    const statusUpdate = page.analysis
+      ? updatePageStatus(pageId, "ready")
+      : signal.aborted
+        ? updatePageStatus(pageId, "pending")
+        : updatePageStatus(pageId, "error", msg);
+    // Keep the original abort/error if the book was deleted while retrying.
+    await statusUpdate.catch(() => {});
     throw err;
   }
 

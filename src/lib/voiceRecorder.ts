@@ -71,6 +71,7 @@ export function selectSupportedAudioMimeType(): string | undefined {
 function stopStreamTracks(stream: MediaStream | null): void {
   if (!stream) return;
   for (const track of stream.getTracks()) {
+    track.onended = null;
     try {
       track.stop();
     } catch {
@@ -246,6 +247,13 @@ export class VoiceRecorderController {
       throw new VoiceRecorderError(
         "failed",
         "Could not start recording. Please try again."
+      );
+    }
+
+    if (mySession !== this.sessionId || !this.isRecording) {
+      throw new VoiceRecorderError(
+        "failed",
+        "The microphone was interrupted. Please try again."
       );
     }
 
