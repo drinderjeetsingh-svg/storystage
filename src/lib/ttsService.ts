@@ -7,16 +7,45 @@ import {
 } from "firebase/ai";
 import { getCachedAudio, putCachedAudio } from "./db";
 import { ai, assertAppCheckReady } from "./firebase";
+import {
+  isKokoroLoaded,
+  KOKORO_MODEL_ID,
+  resolveKokoroVoice,
+  synthesizeKokoroAudio,
+  type KokoroProgressListener,
+} from "./kokoroTts";
 import type { PageAnalysisResult } from "./schemas";
 
 export type StorySegment = PageAnalysisResult["segments"][number];
 export type SegmentMood = StorySegment["mood"];
+export type VoiceEngine = "gemini" | "kokoro";
 
 export const TTS_MODEL: string =
   import.meta.env.VITE_GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
 
-const NARRATOR_VOICE = "Kore";
-const CHARACTER_VOICES = ["Puck", "Aoede", "Fenrir", "Leda", "Zephyr"] as const;
+const VOICE_ENGINE_STORAGE_KEY = "storystage-voice-engine";
+const NARRATOR_VOICE = "Aoede";
+const CHARACTER_VOICES = ["Puck", "Leda", "Fenrir", "Kore", "Zephyr"] as const;
+const TTS_CACHE_VERSION = "v2-soft-narrator";
+
+export function getVoiceEnginePreference(): VoiceEngine {
+  if (typeof window === "undefined") return "gemini";
+  try {
+    const raw = window.localStorage.getItem(VOICE_ENGINE_STORAGE_KEY);
+    return raw === "kokoro" ? "kokoro" : "gemini";
+  } catch {
+    return "gemini";
+  }
+}
+
+export function setVoiceEnginePreference(engine: VoiceEngine): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(VOICE_ENGINE_STORAGE_KEY, engine);
+  } catch {
+    // Ignore storage quota or private browsing errors
+  }
+}
 
 const PLAYABLE_AUDIO_MIMES = new Set([
   "audio/wav",
@@ -28,13 +57,24 @@ const PLAYABLE_AUDIO_MIMES = new Set([
 ]);
 
 const MOOD_STYLE_MAP: Record<StorySegment["mood"], string> = {
-  calm: "calm, soothing children's bedtime storybook tone",
-  warm: "warm, engaging children's audiobook storyteller",
-  playful: "playful, cheerful, and lively for young children",
-  excited: "bright, joyful, and enthusiastic",
-  suspenseful: "gentle, curious, softly hushed storybook suspense",
-  gentle: "soft, tender, and reassuring",
+  calm: "very soft, warm, unhurried bedtime-storyteller voice; gentle, soothing, and calm at a relaxed pace",
+  warm: "warm, tender, softly spoken children's bedtime storyteller; caring and unhurried, never bright or announcer-like",
+  playful: "gentle, smiling, lightly playful storybook delivery; warm and soft-spoken at a cozy pace, never loud or shouty",
+  excited: "softly delighted, twinkling storybook wonder; warm and expressive for young children, never shrill or rushed",
+  suspenseful: "softly hushed, curious, cozy storybook suspense; gentle and quiet without being scary",
+  gentle: "very soft, tender, reassuring lullaby-like storyteller voice; slow, calm, and comforting",
 };
+
+function buildSpeechStyle(
+  speakerRole: StorySegment["speakerRole"],
+  mood: StorySegment["mood"]
+): string {
+  const moodCue = MOOD_STYLE_MAP[mood];
+  if (speakerRole === "narrator") {
+    return `Gentle bedtime narrator for young children, slow and soothing: ${moodCue}`;
+  }
+  return `Expressive, soft-spoken storybook character voice for young children: ${moodCue}`;
+}
 
 const modelCache = new Map<string, GenerativeModel>();
 
@@ -65,14 +105,19 @@ export interface SynthesizeSegmentParams {
   segmentIndex: number;
   segment: StorySegment;
   signal?: AbortSignal;
-  /** When true, returns cached audio if present but skips calling Gemini. */
+  /** When true, skips calling Gemini (still reads cache / loaded Kokoro fallback). */
   cacheOnly?: boolean;
+  /** Active preferred engine; defaults to persisted localStorage preference ("gemini"). */
+  engine?: VoiceEngine;
+  /** Optional download progress callback (0-100) when initializing Kokoro. */
+  onLocalProgress?: KokoroProgressListener;
 }
 
 export interface SynthesizeSegmentResult {
   blob: Blob;
-  source: "gemini" | "cache";
+  source: "gemini" | "kokoro" | "cache";
   voiceName: string;
+  cachedEngine?: VoiceEngine;
 }
 
 function fnv1aHashHex(input: string): string {
@@ -109,13 +154,16 @@ export function buildAudioCacheKey(params: {
   voiceName: string;
   mood: StorySegment["mood"];
   text: string;
+  engine?: VoiceEngine;
   modelName?: string;
 }): string {
-  const modelName = params.modelName ?? TTS_MODEL;
+  const engine = params.engine ?? "gemini";
+  const modelName =
+    params.modelName ?? (engine === "kokoro" ? KOKORO_MODEL_ID : TTS_MODEL);
   const contentHash = fnv1aHashHex(
-    `${modelName}|${params.voiceName}|${params.mood}|${params.text.trim()}`
+    `${TTS_CACHE_VERSION}|${engine}|${modelName}|${params.voiceName}|${params.mood}|${params.text.trim()}`
   );
-  return `${params.bookId}:${params.pageId}:${params.segmentIndex}:${params.voiceName}:${contentHash}`;
+  return `${params.bookId}:${params.pageId}:${params.segmentIndex}:${engine}:${params.voiceName}:${contentHash}`;
 }
 
 function getTtsModel(voiceName: string): GenerativeModel {
@@ -346,24 +394,17 @@ async function generateWithBackoff(
   throw lastError ?? new TtsSynthesisError("UNKNOWN", "TTS synthesis failed.", false);
 }
 
-/**
- * Checks IndexedDB cache first, then calls Gemini TTS with deterministic voice
- * assignment, speechMetadata.style delivery hints, and WAV normalization.
- */
-export async function synthesizeSegmentAudio(
-  params: SynthesizeSegmentParams
-): Promise<SynthesizeSegmentResult> {
-  const { bookId, pageId, segmentIndex, segment, signal, cacheOnly } = params;
-  const cleanText = segment.text.trim();
-  if (!cleanText) {
-    throw new TtsSynthesisError("EMPTY_AUDIO", "Segment has no text to speak.", false);
-  }
-
-  if (signal?.aborted) {
-    throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
-  }
-
-  const voiceName = resolveVoiceName(segment);
+async function synthesizeWithKokoroAndCache(params: {
+  bookId: string;
+  pageId: string;
+  segmentIndex: number;
+  segment: StorySegment;
+  cleanText: string;
+  signal?: AbortSignal;
+  onLocalProgress?: KokoroProgressListener;
+}): Promise<SynthesizeSegmentResult> {
+  const { bookId, pageId, segmentIndex, segment, cleanText, signal, onLocalProgress } = params;
+  const voiceName = resolveKokoroVoice(segment);
   const cacheKey = buildAudioCacheKey({
     bookId,
     pageId,
@@ -371,48 +412,38 @@ export async function synthesizeSegmentAudio(
     voiceName,
     mood: segment.mood,
     text: cleanText,
+    engine: "kokoro",
+    modelName: KOKORO_MODEL_ID,
   });
 
   try {
     const cachedBlob = await getCachedAudio(cacheKey);
     if (cachedBlob && cachedBlob.size > 0) {
-      return { blob: cachedBlob, source: "cache", voiceName };
+      return { blob: cachedBlob, source: "cache", voiceName, cachedEngine: "kokoro" };
     }
   } catch {
-    // Proceed to network synthesis if IndexedDB read fails
-  }
-
-  if (cacheOnly) {
-    throw new TtsSynthesisError("UNAVAILABLE", "Segment is not cached.", false);
+    // Proceed to local synthesis if IndexedDB read fails
   }
 
   if (signal?.aborted) {
     throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
   }
 
-  if (typeof navigator !== "undefined" && !navigator.onLine) {
-    throw new TtsSynthesisError("OFFLINE", "Device is offline.", false);
+  let audioBlob: Blob;
+  try {
+    audioBlob = await synthesizeKokoroAudio(cleanText, voiceName, onLocalProgress);
+  } catch (err) {
+    if (signal?.aborted) {
+      throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new TtsSynthesisError("UNAVAILABLE", `Local Kokoro TTS failed: ${msg}`, false);
   }
-
-  await assertAppCheckReady();
 
   if (signal?.aborted) {
     throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
   }
 
-  const model = getTtsModel(voiceName);
-  // Keep segment.text strictly verbatim; delivery cues live only in speechMetadata.style.
-  const textPart: TextPart = {
-    type: "text",
-    text: cleanText,
-    speechMetadata: {
-      style: MOOD_STYLE_MAP[segment.mood],
-    },
-  };
-
-  const audioBlob = await generateWithBackoff(model, textPart, signal);
-
-  // Persist playable audio locally; swallow storage quota errors so playback succeeds.
   try {
     await putCachedAudio({
       cacheKey,
@@ -423,10 +454,163 @@ export async function synthesizeSegmentAudio(
       createdAt: Date.now(),
     });
   } catch {
-    // Non-fatal
+    // Non-fatal storage quota error
   }
 
-  return { blob: audioBlob, source: "gemini", voiceName };
+  return { blob: audioBlob, source: "kokoro", voiceName, cachedEngine: "kokoro" };
+}
+
+/**
+ * Checks IndexedDB cache first, then synthesizes with the preferred engine:
+ * - "gemini" (default): Gemini TTS, falling back to already-loaded Kokoro if offline/cooling down.
+ * - "kokoro": Local Kokoro-82M (`af_heart` narrator), cached locally in IndexedDB.
+ */
+export async function synthesizeSegmentAudio(
+  params: SynthesizeSegmentParams
+): Promise<SynthesizeSegmentResult> {
+  const {
+    bookId,
+    pageId,
+    segmentIndex,
+    segment,
+    signal,
+    cacheOnly,
+    engine = getVoiceEnginePreference(),
+    onLocalProgress,
+  } = params;
+  const cleanText = segment.text.trim();
+  if (!cleanText) {
+    throw new TtsSynthesisError("EMPTY_AUDIO", "Segment has no text to speak.", false);
+  }
+
+  if (signal?.aborted) {
+    throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
+  }
+
+  if (engine === "kokoro") {
+    return synthesizeWithKokoroAndCache({
+      bookId,
+      pageId,
+      segmentIndex,
+      segment,
+      cleanText,
+      signal,
+      onLocalProgress,
+    });
+  }
+
+  const voiceName = resolveVoiceName(segment);
+  const cacheKey = buildAudioCacheKey({
+    bookId,
+    pageId,
+    segmentIndex,
+    voiceName,
+    mood: segment.mood,
+    text: cleanText,
+    engine: "gemini",
+  });
+
+  try {
+    const cachedBlob = await getCachedAudio(cacheKey);
+    if (cachedBlob && cachedBlob.size > 0) {
+      return { blob: cachedBlob, source: "cache", voiceName, cachedEngine: "gemini" };
+    }
+  } catch {
+    // Proceed to network synthesis if IndexedDB read fails
+  }
+
+  if (cacheOnly) {
+    if (isKokoroLoaded()) {
+      return synthesizeWithKokoroAndCache({
+        bookId,
+        pageId,
+        segmentIndex,
+        segment,
+        cleanText,
+        signal,
+      });
+    }
+    throw new TtsSynthesisError("UNAVAILABLE", "Segment is not cached.", false);
+  }
+
+  if (signal?.aborted) {
+    throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
+  }
+
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    if (isKokoroLoaded()) {
+      return synthesizeWithKokoroAndCache({
+        bookId,
+        pageId,
+        segmentIndex,
+        segment,
+        cleanText,
+        signal,
+      });
+    }
+    throw new TtsSynthesisError("OFFLINE", "Device is offline.", false);
+  }
+
+  try {
+    await assertAppCheckReady();
+
+    if (signal?.aborted) {
+      throw new TtsSynthesisError("ABORTED", "Narration request cancelled.", false);
+    }
+
+    const model = getTtsModel(voiceName);
+    // Keep segment.text strictly verbatim; delivery cues live only in speechMetadata.style.
+    const textPart: TextPart = {
+      type: "text",
+      text: cleanText,
+      speechMetadata: {
+        style: buildSpeechStyle(segment.speakerRole, segment.mood),
+      },
+    };
+
+    const audioBlob = await generateWithBackoff(model, textPart, signal);
+
+    // Persist playable audio locally; swallow storage quota errors so playback succeeds.
+    try {
+      await putCachedAudio({
+        cacheKey,
+        bookId,
+        pageId,
+        audioBlob,
+        mimeType: audioBlob.type || "audio/wav",
+        createdAt: Date.now(),
+      });
+    } catch {
+      // Non-fatal
+    }
+
+    return { blob: audioBlob, source: "gemini", voiceName, cachedEngine: "gemini" };
+  } catch (err) {
+    if (
+      signal?.aborted ||
+      (err instanceof TtsSynthesisError && err.code === "ABORTED")
+    ) {
+      throw err;
+    }
+
+    // If Kokoro is already loaded in memory, use it seamlessly before browser speechSynthesis.
+    if (isKokoroLoaded()) {
+      try {
+        return await synthesizeWithKokoroAndCache({
+          bookId,
+          pageId,
+          segmentIndex,
+          segment,
+          cleanText,
+          signal,
+        });
+      } catch {
+        // Fall through to original Gemini error so browser speech fallback can engage
+      }
+    }
+
+    throw err;
+  }
 }
 
 export interface SynthesizeQuestReplyParams {
@@ -482,7 +666,7 @@ export async function synthesizeQuestReplyAudio(
     type: "text",
     text: cleanText,
     speechMetadata: {
-      style: MOOD_STYLE_MAP[mood],
+      style: buildSpeechStyle(speakerRole, mood),
     },
   };
 

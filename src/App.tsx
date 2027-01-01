@@ -1,9 +1,33 @@
 // src/App.tsx
-import { useState } from "react";
-import { BookHeart, HardDrive } from "lucide-react";
+import { lazy, Suspense, useState } from "react";
+import { BookHeart, HardDrive, Loader2 } from "lucide-react";
 import { BookReviewView } from "./components/BookReviewView";
 import { BookshelfView } from "./components/BookshelfView";
-import { StoryPlayerView } from "./components/player/StoryPlayerView";
+
+const StoryPlayerView = lazy(() =>
+  import("./components/player/StoryPlayerView").then((m) => ({
+    default: m.StoryPlayerView,
+  }))
+);
+
+function StoryPlayerLoadingFallback() {
+  return (
+    <div className="flex min-h-screen items-center justify-center bg-[#FAF6EF] px-4 text-[#2B241E]">
+      <div className="flex w-full max-w-sm flex-col items-center rounded-3xl border border-[#E8DFD1] bg-[#FFFDF9] p-8 text-center shadow-sm">
+        <span className="flex h-14 w-14 items-center justify-center rounded-2xl bg-amber-100 text-amber-700">
+          <BookHeart className="h-7 w-7" />
+        </span>
+        <p className="mt-4 text-lg font-bold tracking-tight text-[#2B241E]">
+          Opening your story...
+        </p>
+        <p className="mt-1 text-sm text-[#6B5D4F]">
+          Getting the illustrations and sounds ready.
+        </p>
+        <Loader2 className="mt-5 h-5 w-5 animate-spin text-amber-600" />
+      </div>
+    </div>
+  );
+}
 
 type AppView = "bookshelf" | "review" | "player";
 
@@ -50,13 +74,15 @@ export default function App() {
 
   if (view === "player" && activeBookId) {
     return (
-      <StoryPlayerView
-        bookId={activeBookId}
-        initialPageIndex={playerStartPageIndex}
-        backTarget={playerReturnView}
-        onExitToReview={handleExitPlayerToReview}
-        onExitToBookshelf={handleBackToShelf}
-      />
+      <Suspense fallback={<StoryPlayerLoadingFallback />}>
+        <StoryPlayerView
+          bookId={activeBookId}
+          initialPageIndex={playerStartPageIndex}
+          backTarget={playerReturnView}
+          onExitToReview={handleExitPlayerToReview}
+          onExitToBookshelf={handleBackToShelf}
+        />
+      </Suspense>
     );
   }
 

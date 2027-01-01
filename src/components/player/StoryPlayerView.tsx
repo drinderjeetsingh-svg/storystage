@@ -64,6 +64,11 @@ function getVoiceSourceBadge(
         label: "Gemini Voice",
         className: "bg-indigo-50 text-indigo-800 ring-1 ring-indigo-200/80",
       };
+    case "kokoro":
+      return {
+        label: "Soft Local (af_heart)",
+        className: "bg-teal-50 text-teal-800 ring-1 ring-teal-200/80",
+      };
     case "cache":
       return {
         label: "Cached Offline",
@@ -636,6 +641,43 @@ export function StoryPlayerView({
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                role="group"
+                aria-label="Narration voice engine"
+                className="inline-flex items-center rounded-full border border-[#E2D5C0] bg-[#F5EFE4] p-0.5 text-[11px] font-semibold"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    voiceQuest.stopAudio();
+                    narration.setVoiceEngine("gemini");
+                  }}
+                  aria-pressed={narration.voiceEngine === "gemini"}
+                  className={`story-touch-target rounded-full px-2.5 py-1 transition ${
+                    narration.voiceEngine === "gemini"
+                      ? "bg-white text-indigo-800 shadow-xs ring-1 ring-indigo-200/80"
+                      : "text-[#7A6B5B] hover:text-[#3C3228]"
+                  }`}
+                >
+                  Gemini AI
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    voiceQuest.stopAudio();
+                    narration.setVoiceEngine("kokoro");
+                  }}
+                  aria-pressed={narration.voiceEngine === "kokoro"}
+                  className={`story-touch-target rounded-full px-2.5 py-1 transition ${
+                    narration.voiceEngine === "kokoro"
+                      ? "bg-white text-teal-800 shadow-xs ring-1 ring-teal-200/80"
+                      : "text-[#7A6B5B] hover:text-[#3C3228]"
+                  }`}
+                >
+                  Soft Local
+                </button>
+              </div>
+
               <button
                 type="button"
                 onClick={() => narration.setAutoTurnPages(!narration.autoTurnPages)}
@@ -717,6 +759,25 @@ export function StoryPlayerView({
               </button>
             </div>
           </div>
+
+          {narration.localVoiceProgress !== null && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-center gap-2.5 border-t border-teal-200/70 bg-teal-50/85 px-4 py-1.5 text-[11px] font-semibold text-teal-900"
+            >
+              <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-teal-700" />
+              <span className="whitespace-nowrap">
+                Downloading soft voice… {narration.localVoiceProgress}%
+              </span>
+              <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-teal-200/80">
+                <span
+                  className="block h-full rounded-full bg-teal-600 transition-all duration-200"
+                  style={{ width: `${Math.max(4, narration.localVoiceProgress)}%` }}
+                />
+              </span>
+            </div>
+          )}
 
           {narration.statusNote && (
             <div

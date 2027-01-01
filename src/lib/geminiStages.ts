@@ -29,13 +29,24 @@ function buildGenerationConfig(
   stage: StageKey,
   base: Omit<GenerationConfig, "temperature" | "thinkingConfig">
 ): GenerationConfig {
-  const isHelium = GEMINI_MODEL.toLowerCase().includes("helium");
-  if (isHelium) {
+  const modelId = GEMINI_MODEL.toLowerCase();
+  if (modelId.includes("helium")) {
     return {
       ...base,
       thinkingConfig: {
         thinkingLevel:
           stage === "stageA" ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+      },
+    };
+  }
+
+  if (modelId.includes("gemini-3.")) {
+    // Gemini 3.x Flash defaults to medium thinking (and 3.8 rejects MINIMAL).
+    // Use LOW thinking and omit low-temperature overrides to avoid reasoning stalls.
+    return {
+      ...base,
+      thinkingConfig: {
+        thinkingLevel: ThinkingLevel.LOW,
       },
     };
   }

@@ -13,6 +13,7 @@
     "firebase": "^13.5.1",
     "heic-to": "^1.6.7",
     "idb": "^8.0.4",
+    "kokoro-js": "^1.2.1",
     "lucide-react": "^1.98.0",
     "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",

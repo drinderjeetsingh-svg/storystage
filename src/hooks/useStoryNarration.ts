@@ -8,19 +8,25 @@ import {
   unlockAudio,
 } from "../lib/audioEngine";
 import type { PageRecord } from "../lib/db";
+import { isKokoroLoaded, preloadKokoro } from "../lib/kokoroTts";
 import {
+  getVoiceEnginePreference,
+  setVoiceEnginePreference,
   synthesizeSegmentAudio,
   TtsSynthesisError,
   type StorySegment,
+  type VoiceEngine,
 } from "../lib/ttsService";
 
 export type NarrationStatus = "idle" | "loading" | "playing" | "paused";
-export type NarrationVoiceSource = "idle" | "gemini" | "cache" | "browser";
+export type NarrationVoiceSource = "idle" | "gemini" | "kokoro" | "cache" | "browser";
 
 export interface NarrationState {
   status: NarrationStatus;
   activeSegmentIndex: number | null;
   voiceSource: NarrationVoiceSource;
+  voiceEngine: VoiceEngine;
+  localVoiceProgress: number | null;
   autoTurnPages: boolean;
   statusNote: string | null;
 }
@@ -36,6 +42,7 @@ export interface UseStoryNarrationResult extends NarrationState {
   togglePlayPause: () => void;
   playFromSegment: (segmentIndex: number) => void;
   stop: () => void;
+  setVoiceEngine: (engine: VoiceEngine) => void;
   setAutoTurnPages: (enabled: boolean) => void;
   dismissStatusNote: () => void;
 }
@@ -121,7 +128,14 @@ function pickBrowserEnglishVoice(): SpeechSynthesisVoice | null {
   return natural ?? englishVoices.find((v) => v.localService) ?? englishVoices[0];
 }
 
-function getFallbackStatusNote(err: unknown, coolingDown: boolean): string {
+function getFallbackStatusNote(
+  err: unknown,
+  coolingDown: boolean,
+  engine: VoiceEngine
+): string {
+  if (engine === "kokoro") {
+    return "Using browser voice (local soft voice unavailable on this device).";
+  }
   if (coolingDown) {
     return "Using browser voice while Gemini voice cools down.";
   }
@@ -150,10 +164,17 @@ export function useStoryNarration({
     null
   );
   const [voiceSource, setVoiceSource] = useState<NarrationVoiceSource>("idle");
+  const [voiceEngine, setVoiceEngineState] = useState<VoiceEngine>(() =>
+    getVoiceEnginePreference()
+  );
+  const [localVoiceProgress, setLocalVoiceProgress] = useState<number | null>(
+    null
+  );
   const [autoTurnPages, setAutoTurnPagesState] = useState(true);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
   const statusRef = useRef<NarrationStatus>("idle");
+  const voiceEngineRef = useRef<VoiceEngine>(voiceEngine);
   const autoTurnRef = useRef(true);
   const pagesRef = useRef(pages);
   const currentPageIndexRef = useRef(currentPageIndex);
@@ -358,7 +379,14 @@ export function useStoryNarration({
     ) => {
       if (nextIndex >= segments.length) return;
       if (isMuted() || signal.aborted) return;
-      if (Date.now() < geminiCooldownUntilRef.current) return;
+
+      const engine = voiceEngineRef.current;
+      if (engine === "gemini" && Date.now() < geminiCooldownUntilRef.current) {
+        return;
+      }
+      if (engine === "kokoro" && !isKokoroLoaded()) {
+        return;
+      }
 
       const nextSegment = segments[nextIndex];
       if (!nextSegment?.text.trim()) return;
@@ -369,6 +397,7 @@ export function useStoryNarration({
         segmentIndex: nextIndex,
         segment: nextSegment,
         signal,
+        engine,
       }).catch(() => {
         // Swallow prefetch errors so active playback is never disrupted.
       });
@@ -385,7 +414,7 @@ export function useStoryNarration({
       pageIndex: number;
       segments: StorySegment[];
       segmentIndex: number;
-      source: "gemini" | "cache";
+      source: "gemini" | "kokoro" | "cache";
       offsetSeconds: number;
       signal: AbortSignal;
     }) => {
@@ -614,7 +643,9 @@ export function useStoryNarration({
       const ctxPromise = getUnlockedAudioContext();
 
       void (async () => {
-        const coolingDown = Date.now() < geminiCooldownUntilRef.current;
+        const activeEngine = voiceEngineRef.current;
+        const coolingDown =
+          activeEngine === "gemini" && Date.now() < geminiCooldownUntilRef.current;
         try {
           const result = await synthesizeSegmentAudio({
             bookId: bookIdRef.current,
@@ -623,13 +654,25 @@ export function useStoryNarration({
             segment,
             signal: controller.signal,
             cacheOnly: coolingDown,
+            engine: activeEngine,
+            onLocalProgress: (percent) => {
+              if (voiceEngineRef.current !== "kokoro") return;
+              setLocalVoiceProgress(percent >= 100 ? null : percent);
+            },
           });
 
           if (runId !== runIdRef.current || controller.signal.aborted || isMuted()) {
             return;
           }
 
-          if (result.source === "gemini") {
+          if (result.source === "kokoro") {
+            setLocalVoiceProgress(null);
+            setStatusNote(
+              activeEngine === "gemini"
+                ? "Using Soft Local voice while Gemini is unavailable."
+                : null
+            );
+          } else if (result.source === "gemini") {
             geminiFailuresRef.current = 0;
             geminiCooldownUntilRef.current = 0;
             setStatusNote(null);
@@ -682,7 +725,9 @@ export function useStoryNarration({
             return;
           }
 
-          if (!coolingDown) {
+          if (activeEngine === "kokoro") {
+            setLocalVoiceProgress(null);
+          } else if (!coolingDown) {
             geminiFailuresRef.current += 1;
             if (geminiFailuresRef.current >= 2) {
               geminiCooldownUntilRef.current = Date.now() + GEMINI_COOLDOWN_MS;
@@ -694,7 +739,7 @@ export function useStoryNarration({
             pageIndex,
             segments,
             segmentIndex: clampedIdx,
-            note: getFallbackStatusNote(err, coolingDown),
+            note: getFallbackStatusNote(err, coolingDown, activeEngine),
           });
         }
       })();
@@ -742,6 +787,7 @@ export function useStoryNarration({
       activeBufferPageIdRef.current === page.id &&
       activeSegmentIndexRef.current !== null &&
       (activeVoiceSourceRef.current === "gemini" ||
+        activeVoiceSourceRef.current === "kokoro" ||
         activeVoiceSourceRef.current === "cache") &&
       pauseOffsetRef.current < activeBufferRef.current.duration - 0.05
     ) {
@@ -794,6 +840,58 @@ export function useStoryNarration({
     stopInternal(false);
   }, [stopInternal]);
 
+  const setVoiceEngine = useCallback(
+    (engine: VoiceEngine) => {
+      if (voiceEngineRef.current === engine) return;
+
+      const wasActive =
+        statusRef.current === "playing" || statusRef.current === "loading";
+      const resumePageIndex = currentPageIndexRef.current;
+      const resumeSegmentIndex = activeSegmentIndexRef.current ?? 0;
+
+      // Cleanly stop any current voice before switching so two voices never overlap.
+      stopInternal(true);
+
+      voiceEngineRef.current = engine;
+      setVoiceEnginePreference(engine);
+      setVoiceEngineState(engine);
+
+      if (engine === "kokoro") {
+        if (!isKokoroLoaded()) {
+          setLocalVoiceProgress(0);
+          if (wasActive && !isMuted()) {
+            startSegmentRef.current?.(resumePageIndex, resumeSegmentIndex);
+          } else {
+            void preloadKokoro((percent) => {
+              if (voiceEngineRef.current !== "kokoro") return;
+              setLocalVoiceProgress(percent >= 100 ? null : percent);
+            })
+              .then(() => {
+                setLocalVoiceProgress(null);
+              })
+              .catch(() => {
+                setLocalVoiceProgress(null);
+                setStatusNote(
+                  "Soft Local voice could not download right now. Browser voice will be used as backup."
+                );
+              });
+          }
+        } else {
+          setLocalVoiceProgress(null);
+          if (wasActive && !isMuted()) {
+            startSegmentRef.current?.(resumePageIndex, resumeSegmentIndex);
+          }
+        }
+      } else {
+        setLocalVoiceProgress(null);
+        if (wasActive && !isMuted()) {
+          startSegmentRef.current?.(resumePageIndex, resumeSegmentIndex);
+        }
+      }
+    },
+    [stopInternal]
+  );
+
   // Resume automatically from segment 0 when auto-turn advances to the target page.
   useEffect(() => {
     if (pendingAutoPlayPageRef.current !== currentPageIndex) return;
@@ -845,11 +943,14 @@ export function useStoryNarration({
     status,
     activeSegmentIndex,
     voiceSource,
+    voiceEngine,
+    localVoiceProgress,
     autoTurnPages,
     statusNote,
     togglePlayPause,
     playFromSegment,
     stop,
+    setVoiceEngine,
     setAutoTurnPages,
     dismissStatusNote,
   };

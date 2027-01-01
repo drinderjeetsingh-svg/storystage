@@ -1,6 +1,468 @@
 {
-  "bookId": "demo-book",
-  "title": "Public-Domain Sample Book (TBD)",
-  "source": "Replace with public-domain spreads and pre-indexed Stage A JSON.",
-  "pages": []
+  "id": "demo-peter-rabbit",
+  "title": "The Tale of Peter Rabbit",
+  "author": "Beatrix Potter",
+  "isDemo": true,
+  "pageCount": 6,
+  "source": "Project Gutenberg eBook #14838 (1902 Frederick Warne & Co. public-domain edition)",
+  "pages": [
+    {
+      "id": "demo-peter-rabbit-page-1",
+      "imageUrl": "/demo-book/pages/page-01.jpg",
+      "originalFilename": "page-01.jpg",
+      "width": 623,
+      "height": 877,
+      "mimeType": "image/jpeg",
+      "ocrText": "The Tale of Peter Rabbit, by Beatrix Potter.",
+      "analysis": {
+        "detectedPageNumber": -1,
+        "pageRole": "cover",
+        "rotationFixDegrees": 0,
+        "isTwoPageSpread": false,
+        "spineSplitX": -1,
+        "ocrFullText": "The Tale of Peter Rabbit, by Beatrix Potter.",
+        "firstSentence": "The Tale of Peter Rabbit, by Beatrix Potter.",
+        "lastSentence": "The Tale of Peter Rabbit, by Beatrix Potter.",
+        "visualSummary": "Classic green hardcover of The Tale of Peter Rabbit featuring Peter hopping along in his blue jacket.",
+        "segments": [
+          {
+            "speakerRole": "narrator",
+            "speakerName": "Narrator",
+            "text": "The Tale of Peter Rabbit, by Beatrix Potter.",
+            "mood": "warm",
+            "ambientSfxTag": "bell_chime"
+          }
+        ],
+        "hotspots": [
+          {
+            "id": "hs_title",
+            "label": "Story Title",
+            "category": "object",
+            "box2d": [70, 85, 235, 905],
+            "sfxTag": "bell_chime",
+            "tapAnimation": "sparkle",
+            "spokenReaction": "Ready for story time?",
+            "confidence": 0.99
+          },
+          {
+            "id": "hs_peter_cover",
+            "label": "Peter Rabbit",
+            "category": "animal",
+            "box2d": [298, 355, 685, 700],
+            "sfxTag": "rabbit_rustle",
+            "tapAnimation": "bounce",
+            "spokenReaction": "Hop, hop, off goes Peter!",
+            "confidence": 0.99
+          },
+          {
+            "id": "hs_author",
+            "label": "Beatrix Potter",
+            "category": "object",
+            "box2d": [780, 145, 965, 860],
+            "sfxTag": "ambient_sparkle",
+            "tapAnimation": "wobble",
+            "spokenReaction": "Written in 1902!",
+            "confidence": 0.96
+          }
+        ]
+      }
+    },
+    {
+      "id": "demo-peter-rabbit-page-2",
+      "imageUrl": "/demo-book/pages/page-02.jpg",
+      "originalFilename": "page-02.jpg",
+      "width": 469,
+      "height": 533,
+      "mimeType": "image/jpeg",
+      "ocrText": "'Now my dears,' said old Mrs. Rabbit one morning, 'you may go into the fields or down the lane, but don't go into Mr. McGregor's garden: your Father had an accident there; he was put in a pie by Mrs. McGregor.'",
+      "analysis": {
+        "detectedPageNumber": 11,
+        "pageRole": "story",
+        "rotationFixDegrees": 0,
+        "isTwoPageSpread": false,
+        "spineSplitX": -1,
+        "ocrFullText": "'Now my dears,' said old Mrs. Rabbit one morning, 'you may go into the fields or down the lane, but don't go into Mr. McGregor's garden: your Father had an accident there; he was put in a pie by Mrs. McGregor.'",
+        "firstSentence": "'Now my dears,' said old Mrs. Rabbit one morning, 'you may go into the fields or down the lane, but don't go into Mr. McGregor's garden: your Father had an accident there; he was put in a pie by Mrs. McGregor.'",
+        "lastSentence": "Now run along, and don't get into mischief.",
+        "visualSummary": "Mother Rabbit hands a basket to Flopsy, Mopsy, and Cotton-tail while mischievous Peter looks away in his blue coat.",
+        "segments": [
+          {
+            "speakerRole": "character",
+            "speakerName": "Mrs. Rabbit",
+            "text": "Now my dears,",
+            "mood": "gentle",
+            "ambientSfxTag": "none"
+          },
+          {
+            "speakerRole": "narrator",
+            "speakerName": "Narrator",
+            "text": "said old Mrs. Rabbit one morning,",
+            "mood": "calm",
+            "ambientSfxTag": "ambient_sparkle"
+          },
+          {
+            "speakerRole": "character",
+            "speakerName": "Mrs. Rabbit",
+            "text": "you may go into the fields or down the lane, but don't go into Mr. McGregor's garden!",
+            "mood": "warm",
+            "ambientSfxTag": "none"
+          },
+          {
+            "speakerRole": "narrator",
+            "speakerName": "Narrator",
+            "text": "Flopsy, Mopsy, and Cotton-tail listened closely, while little Peter quietly peeked away.",
+            "mood": "calm",
+            "ambientSfxTag": "rabbit_rustle"
+          }
+        ],
+        "hotspots": [
+          {
+            "id": "hs_mrs_rabbit",
+            "label": "Mrs. Rabbit",
+            "category": "character",
+            "box2d": [15, 115, 415, 535],
+            "sfxTag": "ambient_sparkle",
+            "tapAnimation": "sway",
+            "spokenReaction": "Be good little bunnies!",
+            "confidence": 0.99
+          },
+          {
+            "id": "hs_basket",
+            "label": "Woven Basket",
+            "category": "object",
+            "box2d": [455, 160, 610, 335],
+            "sfxTag": "bell_chime",
+            "tapAnimation": "wobble",
+            "spokenReaction": "For sweet blackberries!",
+            "confidence": 0.95
+          },
+          {
+            "id": "hs_bunnies",
+            "label": "Flopsy, Mopsy & Cotton-tail",
+            "category": "animal",
+            "box2d": [375, 210, 895, 700],
+            "sfxTag": "rabbit_rustle",
+            "tapAnimation": "bounce",
+            "spokenReaction": "Three good little bunnies!",
+            "confidence": 0.98
+          },
+          {
+            "id": "hs_peter_coat",
+            "label": "Peter in Blue Coat",
+            "category": "character",
+            "box2d": [405, 665, 985, 975],
+            "sfxTag": "footsteps_grass",
+            "tapAnimation": "bounce",
+            "spokenReaction": "Oh Peter, listen to Mama!",
+            "confidence": 0.99
+          }
+        ]
+      }
+    },
+    {
+      "id": "demo-peter-rabbit-page-3",
+      "imageUrl": "/demo-book/pages/page-03.jpg",
+      "originalFilename": "page-03.jpg",
+      "width": 440,
+      "height": 475,
+      "mimeType": "image/jpeg",
+      "ocrText": "But Peter, who was very naughty, ran straight away to Mr. McGregor's garden, and squeezed under the gate!",
+      "analysis": {
+        "detectedPageNumber": 19,
+        "pageRole": "story",
+        "rotationFixDegrees": 0,
+        "isTwoPageSpread": false,
+        "spineSplitX": -1,
+        "ocrFullText": "But Peter, who was very naughty, ran straight away to Mr. McGregor's garden, and squeezed under the gate!",
+        "firstSentence": "But Peter, who was very naughty, ran straight away to Mr. McGregor's garden, and squeezed under the gate!",
+        "lastSentence": "But Peter, who was very naughty, ran straight away to Mr. McGregor's garden, and squeezed under the gate!",
+        "visualSummary": "Peter Rabbit squeezes under the tall wooden gate of Mr. McGregor's garden beside dry autumn leaves and a holly bush.",
+        "segments": [
+          {
+            "speakerRole": "narrator",
+            "speakerName": "Narrator",
+            "text": "But Peter, who was very naughty, ran straight away to Mr. McGregor's garden, and squeezed under the gate!",
+            "mood": "playful",
+            "ambientSfxTag": "door_creak"
+          }
+        ],
+        "hotspots": [
+          {
+            "id": "hs_gate",
+            "label": "Garden Gate",
+            "category": "object",
+            "box2d": [20, 75, 620, 370],
+            "sfxTag": "door_creak",
+            "tapAnimation": "wobble",
+            "spokenReaction": "Creeeak goes the gate!",
+            "confidence": 0.98
+          },
+          {
+            "id": "hs_peter_squeeze",
+            "label": "Sneaky Peter",
+            "category": "animal",
+            "box2d": [175, 360, 830, 715],
+            "sfxTag": "rabbit_rustle",
+            "tapAnimation": "bounce",
+            "spokenReaction": "Wiggle, wiggle under!",
+            "confidence": 0.99
+          },
+          {
+            "id": "hs_holly",
+            "label": "Holly Bush",
+            "category": "nature",
+            "box2d": [25, 695, 520, 960],
+            "sfxTag": "wind_breeze",
+            "tapAnimation": "sway",
+            "spokenReaction": "Whoosh in the breeze!",
+            "confidence": 0.94
+          },
+          {
+            "id": "hs_leaves",
+            "label": "Crunchy Leaves",
+            "category": "nature",
+            "box2d": [565, 520, 985, 985],
+            "sfxTag": "footsteps_grass",
+            "tapAnimation": "ripple",
+            "spokenReaction": "Crunch, crunch, softly!",
+            "confidence": 0.95
+          }
+        ]
+      }
+    },
+    {
+      "id": "demo-peter-rabbit-page-4",
+      "imageUrl": "/demo-book/pages/page-04.jpg",
+      "originalFilename": "page-04.jpg",
+      "width": 437,
+      "height": 512,
+      "mimeType": "image/jpeg",
+      "ocrText": "Peter gave himself up for lost, and shed big tears; but his sobs were overheard by some friendly sparrows, who flew to him in great excitement, and implored him to exert himself.",
+      "analysis": {
+        "detectedPageNumber": 32,
+        "pageRole": "story",
+        "rotationFixDegrees": 0,
+        "isTwoPageSpread": false,
+        "spineSplitX": -1,
+        "ocrFullText": "Peter gave himself up for lost, and shed big tears; but his sobs were overheard by some friendly sparrows, who flew to him in great excitement, and implored him to exert himself.",
+        "firstSentence": "Peter gave himself up for lost, and shed big tears; but his sobs were overheard by some friendly sparrows, who flew to him in great excitement, and implored him to exert himself.",
+        "lastSentence": "They flew to him in great excitement, and implored him to exert himself.",
+        "visualSummary": "Peter Rabbit hangs tangled in the gooseberry net while three friendly brown sparrows chirp excitedly beside him.",
+        "segments": [
+          {
+            "speakerRole": "narrator",
+            "speakerName": "Narrator",
+            "text": "Peter gave himself up for lost, and shed big tears; but his sobs were overheard by some friendly sparrows, who flew to him in great excitement.",
+            "mood": "suspenseful",
+            "ambientSfxTag": "bird_chirp"
+          },
+          {
+            "speakerRole": "character",
+            "speakerName": "Sparrow",
+            "text": "Chirp, chirp! Don't give up, Peter! You can wriggle free!",
+            "mood": "playful",
+            "ambientSfxTag": "bird_chirp"
+          }
+        ],
+        "hotspots": [
+          {
+            "id": "hs_net",
+            "label": "Gooseberry Net",
+            "category": "nature",
+            "box2d": [10, 105, 360, 645],
+            "sfxTag": "wind_breeze",
+            "tapAnimation": "sway",
+            "spokenReaction": "Careful of the net!",
+            "confidence": 0.96
+          },
+          {
+            "id": "hs_peter_net",
+            "label": "Tangled Peter",
+            "category": "animal",
+            "box2d": [245, 95, 790, 565],
+            "sfxTag": "rabbit_rustle",
+            "tapAnimation": "wobble",
+            "spokenReaction": "Wriggle out, Peter!",
+            "confidence": 0.98
+          },
+          {
+            "id": "hs_sparrows",
+            "label": "Friendly Sparrows",
+            "category": "animal",
+            "box2d": [475, 565, 895, 980],
+            "sfxTag": "bird_chirp",
+            "tapAnimation": "bounce",
+            "spokenReaction": "Tweet, tweet, keep trying!",
+            "confidence": 0.99
+          },
+          {
+            "id": "hs_grass",
+            "label": "Garden Grass",
+            "category": "nature",
+            "box2d": [765, 80, 980, 730],
+            "sfxTag": "footsteps_grass",
+            "tapAnimation": "ripple",
+            "spokenReaction": "Soft garden earth!",
+            "confidence": 0.92
+          }
+        ]
+      }
+    },
+    {
+      "id": "demo-peter-rabbit-page-5",
+      "imageUrl": "/demo-book/pages/page-05.jpg",
+      "originalFilename": "page-05.jpg",
+      "width": 420,
+      "height": 433,
+      "mimeType": "image/jpeg",
+      "ocrText": "And rushed into the tool-shed, and jumped into a can. It would have been a beautiful thing to hide in, if it had not had so much water in it.",
+      "analysis": {
+        "detectedPageNumber": 36,
+        "pageRole": "story",
+        "rotationFixDegrees": 0,
+        "isTwoPageSpread": false,
+        "spineSplitX": -1,
+        "ocrFullText": "And rushed into the tool-shed, and jumped into a can. It would have been a beautiful thing to hide in, if it had not had so much water in it.",
+        "firstSentence": "And rushed into the tool-shed, and jumped into a can.",
+        "lastSentence": "It would have been a beautiful thing to hide in, if it had not had so much water in it.",
+        "visualSummary": "Peter Rabbit splashes head-first into a large pale-green metal watering can full of water.",
+        "segments": [
+          {
+            "speakerRole": "narrator",
+            "speakerName": "Narrator",
+            "text": "And rushed into the tool-shed, and jumped into a can. It would have been a beautiful thing to hide in, if it had not had so much water in it!",
+            "mood": "playful",
+            "ambientSfxTag": "water_splash"
+          },
+          {
+            "speakerRole": "character",
+            "speakerName": "Peter",
+            "text": "Splash! Oh dear, it is terribly wet in here!",
+            "mood": "excited",
+            "ambientSfxTag": "water_splash"
+          }
+        ],
+        "hotspots": [
+          {
+            "id": "hs_peter_splash",
+            "label": "Splashy Peter",
+            "category": "animal",
+            "box2d": [10, 175, 420, 540],
+            "sfxTag": "rabbit_rustle",
+            "tapAnimation": "bounce",
+            "spokenReaction": "Watch that fluffy tail!",
+            "confidence": 0.98
+          },
+          {
+            "id": "hs_watering_can",
+            "label": "Watering Can",
+            "category": "water",
+            "box2d": [345, 185, 985, 685],
+            "sfxTag": "water_splash",
+            "tapAnimation": "wobble",
+            "spokenReaction": "Splish, splash inside!",
+            "confidence": 0.99
+          },
+          {
+            "id": "hs_spout",
+            "label": "Sprinkler Spout",
+            "category": "water",
+            "box2d": [225, 600, 835, 985],
+            "sfxTag": "rain_soft",
+            "tapAnimation": "ripple",
+            "spokenReaction": "Pitter, patter raindrops!",
+            "confidence": 0.97
+          }
+        ]
+      }
+    },
+    {
+      "id": "demo-peter-rabbit-page-6",
+      "imageUrl": "/demo-book/pages/page-06.jpg",
+      "originalFilename": "page-06.jpg",
+      "width": 461,
+      "height": 554,
+      "mimeType": "image/jpeg",
+      "ocrText": "Presently, he came to a pond where Mr. McGregor filled his water-cans. A white cat was staring at some gold-fish. Peter slipped quietly away and hurried safely home to his cozy bed. The end.",
+      "analysis": {
+        "detectedPageNumber": 47,
+        "pageRole": "story",
+        "rotationFixDegrees": 0,
+        "isTwoPageSpread": false,
+        "spineSplitX": -1,
+        "ocrFullText": "Presently, he came to a pond where Mr. McGregor filled his water-cans. A white cat was staring at some gold-fish. Peter slipped quietly away and hurried safely home to his cozy bed. The end.",
+        "firstSentence": "Presently, he came to a pond where Mr. McGregor filled his water-cans.",
+        "lastSentence": "Peter slipped quietly away and hurried safely home to his cozy bed. The end.",
+        "visualSummary": "Peter peeks cautiously behind a watering can while a white cat sits on a stone wall watching goldfish swim in the pond.",
+        "segments": [
+          {
+            "speakerRole": "narrator",
+            "speakerName": "Narrator",
+            "text": "Presently, he came to a pond where Mr. McGregor filled his water-cans. A white cat was staring at some gold-fish, and she sat very, very still.",
+            "mood": "calm",
+            "ambientSfxTag": "water_splash"
+          },
+          {
+            "speakerRole": "narrator",
+            "speakerName": "Narrator",
+            "text": "Peter thought it best to slip quietly away without speaking to her, and hurried safely home to his warm, cozy bed. The end.",
+            "mood": "gentle",
+            "ambientSfxTag": "bell_chime"
+          }
+        ],
+        "hotspots": [
+          {
+            "id": "hs_peeking_peter",
+            "label": "Peeking Peter",
+            "category": "animal",
+            "box2d": [75, 255, 285, 375],
+            "sfxTag": "rabbit_rustle",
+            "tapAnimation": "bounce",
+            "spokenReaction": "Shhh! Sneak past quietly!",
+            "confidence": 0.96
+          },
+          {
+            "id": "hs_pond_can",
+            "label": "Garden Can",
+            "category": "object",
+            "box2d": [175, 20, 485, 365],
+            "sfxTag": "rain_soft",
+            "tapAnimation": "wobble",
+            "spokenReaction": "Drip, drip from the can!",
+            "confidence": 0.95
+          },
+          {
+            "id": "hs_white_cat",
+            "label": "White Cat",
+            "category": "animal",
+            "box2d": [245, 390, 555, 865],
+            "sfxTag": "cat_meow",
+            "tapAnimation": "sway",
+            "spokenReaction": "Softly purring cat!",
+            "confidence": 0.99
+          },
+          {
+            "id": "hs_goldfish",
+            "label": "Goldfish Pond",
+            "category": "water",
+            "box2d": [680, 65, 980, 830],
+            "sfxTag": "water_splash",
+            "tapAnimation": "ripple",
+            "spokenReaction": "Blub, blub, little fish!",
+            "confidence": 0.98
+          },
+          {
+            "id": "hs_reeds",
+            "label": "Pond Reeds",
+            "category": "nature",
+            "box2d": [370, 605, 960, 980],
+            "sfxTag": "wind_breeze",
+            "tapAnimation": "sway",
+            "spokenReaction": "Swaying softly by water!",
+            "confidence": 0.93
+          }
+        ]
+      }
+    }
+  ]
 }

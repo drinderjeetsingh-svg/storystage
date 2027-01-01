@@ -4,8 +4,10 @@ import {
   BookOpen,
   HardDrive,
   Library,
+  Loader2,
   Play,
   Plus,
+  RotateCcw,
   Sparkles,
   Trash2,
 } from "lucide-react";
@@ -16,6 +18,13 @@ import {
   type BookRecord,
   type PageRecord,
 } from "../lib/db";
+import {
+  DEMO_BOOK_ID,
+  ensureDemoBookHydrated,
+  isDemoBookDismissed,
+  restoreDemoBook,
+  setDemoBookDismissed,
+} from "../lib/demoBookLoader";
 import { BlobImage } from "./BlobImage";
 import { ImportModalOrPanel } from "./ImportModalOrPanel";
 
@@ -41,6 +50,10 @@ export function BookshelfView({
   const [showImportModal, setShowImportModal] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [restoringDemo, setRestoringDemo] = useState(false);
+  const [demoNotice, setDemoNotice] = useState<string | null>(null);
+
+  const hasDemoBook = items.some(({ book }) => book.id === DEMO_BOOK_ID);
 
   const refreshBooks = useCallback(async () => {
     setError(null);
@@ -64,7 +77,13 @@ export function BookshelfView({
     let cancelled = false;
     (async () => {
       try {
-        const books = await listLocalBooks();
+        let books = await listLocalBooks();
+        if (books.length === 0 && !isDemoBookDismissed()) {
+          const status = await ensureDemoBookHydrated();
+          if (status === "hydrated") {
+            books = await listLocalBooks();
+          }
+        }
         const withCovers = await Promise.all(
           books.map(async (book) => ({
             book,
@@ -95,12 +114,31 @@ export function BookshelfView({
     setDeletingId(bookId);
     try {
       await deleteBookCascade(bookId);
+      if (bookId === DEMO_BOOK_ID) {
+        setDemoBookDismissed(true);
+      }
       setConfirmDeleteId(null);
       await refreshBooks();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to delete book.");
     } finally {
       setDeletingId(null);
+    }
+  }
+
+  async function handleRestoreDemo() {
+    setRestoringDemo(true);
+    setDemoNotice(null);
+    setError(null);
+    try {
+      const status = await restoreDemoBook();
+      if (status === "failed") {
+        setDemoNotice("Could not load the demo book right now. Check your connection and try again.");
+      } else {
+        await refreshBooks();
+      }
+    } finally {
+      setRestoringDemo(false);
     }
   }
 
@@ -128,16 +166,39 @@ export function BookshelfView({
         </div>
 
         {items.length > 0 && (
-          <button
-            type="button"
-            onClick={() => setShowImportModal(true)}
-            className="inline-flex items-center gap-2 rounded-full bg-amber-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-amber-700 active:scale-[0.99]"
-          >
-            <Plus className="h-4 w-4" />
-            <span>Import Book</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2.5">
+            {!hasDemoBook && (
+              <button
+                type="button"
+                onClick={() => void handleRestoreDemo()}
+                disabled={restoringDemo}
+                className="inline-flex items-center gap-1.5 rounded-full border border-[#D8CAB3] bg-white px-4 py-2.5 text-sm font-semibold text-[#3C3228] shadow-xs transition hover:bg-[#FAF6EF] disabled:opacity-60"
+              >
+                {restoringDemo ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-amber-700" />
+                ) : (
+                  <RotateCcw className="h-4 w-4 text-amber-700" />
+                )}
+                <span>{restoringDemo ? "Restoring..." : "Restore Demo Book"}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowImportModal(true)}
+              className="inline-flex items-center gap-2 rounded-full bg-amber-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-amber-700 active:scale-[0.99]"
+            >
+              <Plus className="h-4 w-4" />
+              <span>Import Book</span>
+            </button>
+          </div>
         )}
       </div>
+
+      {demoNotice && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+          {demoNotice}
+        </div>
+      )}
 
       {error && (
         <div className="rounded-2xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
@@ -167,6 +228,21 @@ export function BookshelfView({
               Upload a handful of book page photos or a PDF below. StoryStage will
               straighten, analyze, and sort every page right in your browser.
             </p>
+            <div className="mt-4">
+              <button
+                type="button"
+                onClick={() => void handleRestoreDemo()}
+                disabled={restoringDemo}
+                className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-white px-4 py-2 text-sm font-semibold text-amber-900 shadow-xs transition hover:bg-amber-50 disabled:opacity-60"
+              >
+                {restoringDemo ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-amber-700" />
+                ) : (
+                  <RotateCcw className="h-4 w-4 text-amber-700" />
+                )}
+                <span>{restoringDemo ? "Restoring Demo..." : "Restore Demo Book"}</span>
+              </button>
+            </div>
           </div>
 
           <ImportModalOrPanel mode="panel" onImportComplete={handleImportComplete} />
@@ -202,6 +278,12 @@ export function BookshelfView({
                     <HardDrive className="h-3 w-3 text-emerald-700" />
                     On this device
                   </span>
+                  {book.sourceType === "demo" && (
+                    <span className="absolute top-3 right-3 inline-flex items-center gap-1 rounded-full bg-amber-600/95 px-2.5 py-1 text-[11px] font-semibold text-white shadow-xs backdrop-blur-xs">
+                      <Sparkles className="h-3 w-3" />
+                      Demo Book
+                    </span>
+                  )}
                 </button>
 
                 <div className="flex flex-1 flex-col p-5">
