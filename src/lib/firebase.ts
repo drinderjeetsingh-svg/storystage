@@ -2,7 +2,7 @@
 import { initializeApp, type FirebaseOptions } from "firebase/app";
 import {
   initializeAppCheck,
-  ReCaptchaV3Provider,
+  ReCaptchaEnterpriseProvider,
   type AppCheck,
 } from "firebase/app-check";
 import { getAI, GoogleAIBackend } from "firebase/ai";
@@ -39,7 +39,7 @@ export function initStoryStageAppCheck(): AppCheck | null {
   }
 
   appCheckInstance = initializeAppCheck(firebaseApp, {
-    provider: new ReCaptchaV3Provider(siteKey),
+    provider: new ReCaptchaEnterpriseProvider(siteKey),
     isTokenAutoRefreshEnabled: true,
   });
 

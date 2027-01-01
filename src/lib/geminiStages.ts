@@ -1,5 +1,10 @@
 // src/lib/geminiStages.ts
-import { getGenerativeModel, type Part } from "firebase/ai";
+import {
+  getGenerativeModel,
+  ThinkingLevel,
+  type GenerationConfig,
+  type Part,
+} from "firebase/ai";
 import { ai, GEMINI_MODEL } from "./firebase";
 import { blobToBase64 } from "./mediaPrep";
 import {
@@ -17,6 +22,35 @@ import {
 } from "./schemas";
 
 export const MAX_PAGES_PER_BOOK = 12;
+
+type StageKey = "stageA" | "stageB" | "stageC";
+
+function buildGenerationConfig(
+  stage: StageKey,
+  base: Omit<GenerationConfig, "temperature" | "thinkingConfig">
+): GenerationConfig {
+  const isHelium = GEMINI_MODEL.toLowerCase().includes("helium");
+  if (isHelium) {
+    return {
+      ...base,
+      thinkingConfig: {
+        thinkingLevel:
+          stage === "stageA" ? ThinkingLevel.LOW : ThinkingLevel.MINIMAL,
+      },
+    };
+  }
+
+  const temperatureByStage: Record<StageKey, number> = {
+    stageA: 0.2,
+    stageB: 0.1,
+    stageC: 0.6,
+  };
+
+  return {
+    ...base,
+    temperature: temperatureByStage[stage],
+  };
+}
 
 async function withBackoff<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
   let lastError: unknown;
@@ -50,11 +84,10 @@ export async function runStageAAnalyzePage(
     model: GEMINI_MODEL,
     systemInstruction:
       "You are a children's picture-book director. Extract accurate verbatim OCR text, split prose into narrator vs character segments, and return up to 6 tight [ymin, xmin, ymax, xmax] bounding boxes (0-1000 integer scale) for clearly visible animals, water, weather, or interactive objects. Never invent objects not drawn on the page. Use 'none' or 'ambient_sparkle' if no SFX enum matches cleanly.",
-    generationConfig: {
-      temperature: 0.2,
+    generationConfig: buildGenerationConfig("stageA", {
       responseMimeType: "application/json",
       responseSchema: pageAnalysisResponseSchema,
-    },
+    }),
   });
 
   const imagePart: Part = {
@@ -100,11 +133,10 @@ export async function runStageBOrderPages(
     model: GEMINI_MODEL,
     systemInstruction:
       "You sort scrambled children's picture-book pages into canonical reading order using cover/title cues, printed page numbers, sentence continuity, and visual progression. Return every input tempPageId exactly once in orderedPageIds.",
-    generationConfig: {
-      temperature: 0.1,
+    generationConfig: buildGenerationConfig("stageB", {
       responseMimeType: "application/json",
       responseSchema: bookOrderResponseSchema,
-    },
+    }),
   });
 
   return withBackoff(async () => {
@@ -150,11 +182,10 @@ export async function runStageCVoiceQuest(
     model: GEMINI_MODEL,
     systemInstruction:
       "You are the friendly story guide inside a child's picture book. Reply in 1-2 warm, playful sentences grounded strictly in the provided story pages. You may pulse one existing highlightHotspotId from the active page, trigger one matching SFX tag, or set jumpToPageIndex if the child asks to see another page (otherwise -1). Always provide 2 short followUpChoices.",
-    generationConfig: {
-      temperature: 0.6,
+    generationConfig: buildGenerationConfig("stageC", {
       responseMimeType: "application/json",
       responseSchema: questTurnResponseSchema,
-    },
+    }),
   });
 
   const parts: (string | Part)[] = [

@@ -35,8 +35,49 @@ export async function compressImageForGemini(
       );
     });
 
+    canvas.width = 0;
+    canvas.height = 0;
+
     return { blob, width, height, mimeType: "image/jpeg" };
   } finally {
+    bitmap.close();
+  }
+}
+
+export async function rotateImageBlob(
+  blob: Blob,
+  clockwiseDegrees: 90 | 180 | 270,
+  quality = 0.85
+): Promise<PreparedImage> {
+  const bitmap = await createImageBitmap(blob);
+  const canvas = document.createElement("canvas");
+  try {
+    const swapDimensions = clockwiseDegrees === 90 || clockwiseDegrees === 270;
+    const width = swapDimensions ? bitmap.height : bitmap.width;
+    const height = swapDimensions ? bitmap.width : bitmap.height;
+
+    canvas.width = width;
+    canvas.height = height;
+
+    const ctx = canvas.getContext("2d");
+    if (!ctx) throw new Error("Canvas 2D context unavailable");
+
+    ctx.translate(width / 2, height / 2);
+    ctx.rotate((clockwiseDegrees * Math.PI) / 180);
+    ctx.drawImage(bitmap, -bitmap.width / 2, -bitmap.height / 2);
+
+    const rotatedBlob = await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob(
+        (b) => (b ? resolve(b) : reject(new Error("JPEG encoding failed"))),
+        "image/jpeg",
+        quality
+      );
+    });
+
+    return { blob: rotatedBlob, width, height, mimeType: "image/jpeg" };
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
     bitmap.close();
   }
 }

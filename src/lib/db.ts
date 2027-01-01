@@ -195,3 +195,52 @@ export async function deleteBookCascade(bookId: string): Promise<void> {
 
   await tx.done;
 }
+
+export async function updatePageStatus(
+  pageId: string,
+  status: PageRecord["status"],
+  errorMessage?: string
+): Promise<void> {
+  const db = await getDb();
+  const existing = await db.get("pages", pageId);
+  if (!existing) throw new Error(`Page not found: ${pageId}`);
+
+  await db.put("pages", {
+    ...existing,
+    status,
+    errorMessage: status === "error" ? errorMessage : undefined,
+  });
+}
+
+export async function updateManualBookOrder(
+  bookId: string,
+  orderedPageIds: string[],
+  title?: string
+): Promise<void> {
+  const db = await getDb();
+  const book = await db.get("books", bookId);
+  if (!book) throw new Error(`Book not found: ${bookId}`);
+
+  const trimmedTitle = title?.trim();
+  await db.put("books", {
+    ...book,
+    ...(trimmedTitle ? { title: trimmedTitle } : {}),
+    orderedPageIds,
+    updatedAt: Date.now(),
+  });
+}
+
+export async function getBookCoverPage(bookId: string): Promise<PageRecord | null> {
+  const db = await getDb();
+  const book = await db.get("books", bookId);
+  if (!book) return null;
+
+  const firstId = book.orderedPageIds[0];
+  if (firstId) {
+    const cover = await db.get("pages", firstId);
+    if (cover) return cover;
+  }
+
+  const allPages = await db.getAllFromIndex("pages", "by-book", bookId);
+  return allPages[0] ?? null;
+}

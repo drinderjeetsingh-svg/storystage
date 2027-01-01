@@ -1,94 +1,58 @@
 // src/App.tsx
-import { useEffect, useState } from "react";
-import { compressImageForGemini } from "./lib/mediaPrep";
-import { runStageAAnalyzePage } from "./lib/geminiStages";
-import type { PageAnalysisResult } from "./lib/schemas";
+import { useState } from "react";
+import { BookHeart, HardDrive } from "lucide-react";
+import { BookReviewView } from "./components/BookReviewView";
+import { BookshelfView } from "./components/BookshelfView";
 
 export default function App() {
-  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
-  const [analysis, setAnalysis] = useState<PageAnalysisResult | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [selectedBookId, setSelectedBookId] = useState<string | null>(null);
+  const [refreshToken, setRefreshToken] = useState(0);
 
-  useEffect(() => {
-    return () => {
-      if (previewUrl) URL.revokeObjectURL(previewUrl);
-    };
-  }, [previewUrl]);
-
-  async function handleFileChange(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    setLoading(true);
-    setError(null);
-    setAnalysis(null);
-
-    try {
-      const prepared = await compressImageForGemini(file);
-      const url = URL.createObjectURL(prepared.blob);
-      setPreviewUrl(url);
-
-      const result = await runStageAAnalyzePage(prepared.blob);
-      setAnalysis(result);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Analysis failed");
-    } finally {
-      setLoading(false);
-    }
+  function handleBackToShelf() {
+    setSelectedBookId(null);
+    setRefreshToken((n) => n + 1);
   }
 
   return (
-    <main className="mx-auto max-w-3xl p-6 font-sans">
-      <h1 className="text-2xl font-bold">StoryStage — Day 1 Stage A Smoke Test</h1>
-      <p className="mt-1 text-sm text-slate-600">
-        Upload one public-domain illustration to verify Firebase AI Logic + bounding boxes.
-      </p>
+    <div className="min-h-screen bg-[#FAF6EF] text-[#2B241E]">
+      <nav className="sticky top-0 z-30 border-b border-[#E8DFD1] bg-[#FFFDF9]/90 backdrop-blur-md">
+        <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-3 sm:px-6">
+          <button
+            type="button"
+            onClick={handleBackToShelf}
+            className="inline-flex items-center gap-2.5 text-left"
+          >
+            <span className="flex h-9 w-9 items-center justify-center rounded-2xl bg-amber-600 text-white shadow-xs">
+              <BookHeart className="h-5 w-5" />
+            </span>
+            <span className="flex flex-col leading-tight">
+              <span className="text-base font-extrabold tracking-tight text-[#2B241E]">
+                StoryStage
+              </span>
+              <span className="text-[11px] font-medium text-[#7A6B5B]">
+                Living Picture Books
+              </span>
+            </span>
+          </button>
 
-      <input
-        type="file"
-        accept="image/*"
-        onChange={handleFileChange}
-        className="mt-4 block text-sm"
-      />
-
-      {loading && <p className="mt-4 text-sm font-medium text-indigo-600">Analyzing with Gemini...</p>}
-      {error && <p className="mt-4 text-sm text-red-600">{error}</p>}
-
-      {previewUrl && (
-        <div className="relative mt-6 inline-block overflow-hidden rounded-lg border border-slate-200">
-          {/* Lock container to exact image aspect ratio (no object-cover) */}
-          <img src={previewUrl} alt="Book page" className="block max-h-[70vh] w-auto" />
-
-          {analysis?.hotspots.map((h) => {
-            const [ymin, xmin, ymax, xmax] = h.box2d;
-            return (
-              <button
-                key={h.id}
-                type="button"
-                onClick={() => alert(`${h.label} (${h.sfxTag}) — ${h.spokenReaction}`)}
-                style={{
-                  top: `${ymin / 10}%`,
-                  left: `${xmin / 10}%`,
-                  height: `${(ymax - ymin) / 10}%`,
-                  width: `${(xmax - xmin) / 10}%`,
-                }}
-                className="absolute rounded-md border-2 border-amber-400 bg-amber-300/20 text-left transition hover:bg-amber-300/35"
-              >
-                <span className="inline-block rounded bg-amber-500 px-1.5 py-0.5 text-[11px] font-semibold text-white">
-                  {h.label} · {h.sfxTag}
-                </span>
-              </button>
-            );
-          })}
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-900 ring-1 ring-emerald-200/80">
+            <HardDrive className="h-3.5 w-3.5 text-emerald-700" />
+            <span className="hidden sm:inline">Private &amp; Local-First</span>
+            <span className="sm:hidden">Local-First</span>
+          </span>
         </div>
-      )}
+      </nav>
 
-      {analysis && (
-        <pre className="mt-6 max-h-80 overflow-auto rounded-lg bg-slate-950 p-4 text-xs text-slate-100">
-          {JSON.stringify(analysis, null, 2)}
-        </pre>
-      )}
-    </main>
+      <main className="mx-auto max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
+        {selectedBookId ? (
+          <BookReviewView bookId={selectedBookId} onBack={handleBackToShelf} />
+        ) : (
+          <BookshelfView
+            onOpenBook={(bookId) => setSelectedBookId(bookId)}
+            refreshToken={refreshToken}
+          />
+        )}
+      </main>
+    </div>
   );
 }
