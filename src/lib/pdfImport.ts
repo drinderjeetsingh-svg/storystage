@@ -1,6 +1,7 @@
 // src/lib/pdfImport.ts
-import { getDocument, GlobalWorkerOptions } from "pdfjs-dist";
-import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+// The legacy build polyfills APIs that Safari and other older browsers lack.
+import { getDocument, GlobalWorkerOptions } from "pdfjs-dist/legacy/build/pdf.mjs";
+import pdfWorkerUrl from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?url";
 import type { PreparedImage } from "./mediaPrep";
 
 GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -19,7 +20,8 @@ export async function renderPdfToPreparedPages(
   onPageRendered?: (current: number, total: number) => void
 ): Promise<PdfRenderResult> {
   const data = new Uint8Array(await pdfFile.arrayBuffer());
-  const loadingTask = getDocument({ data });
+  // Without the decoders, JPEG 2000 and JBIG2 scans render as blank pages.
+  const loadingTask = getDocument({ data, wasmUrl: "/pdfjs/wasm/" });
 
   try {
     const pdf = await loadingTask.promise;

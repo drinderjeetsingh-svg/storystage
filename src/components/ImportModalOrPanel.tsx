@@ -322,13 +322,17 @@ export function ImportModalOrPanel({
 
   if (mode === "modal") {
     return (
+      // The overlay scrolls; the inner wrapper centers the card only when it
+      // fits, so the top of a tall card is never pushed out of reach.
       <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-[#2B241E]/45 p-4 backdrop-blur-xs"
+        className="fixed inset-0 z-50 overflow-y-auto overscroll-contain bg-[#2B241E]/45 backdrop-blur-xs"
         role="dialog"
         aria-modal="true"
         aria-label="Import a picture book"
       >
-        {content}
+        <div className="flex min-h-full items-center justify-center p-4">
+          {content}
+        </div>
       </div>
     );
   }
