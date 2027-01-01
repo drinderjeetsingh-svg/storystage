@@ -24,6 +24,7 @@ import {
   useStoryNarration,
   type NarrationVoiceSource,
 } from "../../hooks/useStoryNarration";
+import { useVoiceQuest } from "../../hooks/useVoiceQuest";
 import {
   isMuted,
   playPageFlip,
@@ -37,6 +38,7 @@ import {
   type PageRecord,
 } from "../../lib/db";
 import { HotspotStage } from "./HotspotStage";
+import { VoiceQuestDrawer } from "./VoiceQuestDrawer";
 
 interface StoryPlayerViewProps {
   bookId: string;
@@ -215,23 +217,45 @@ export function StoryPlayerView({
     onAdvancePage: handleAutoAdvancePage,
   });
 
+  const jumpToPageFromQuest = useCallback(
+    (targetIndex: number) => {
+      if (pages.length === 0) return;
+      const clamped = Math.max(0, Math.min(pages.length - 1, targetIndex));
+      if (clamped === currentIndex) return;
+      narration.stop();
+      performPageFlip(clamped, { fromAutoTurn: true });
+    },
+    [currentIndex, narration, pages.length, performPageFlip]
+  );
+
+  const voiceQuest = useVoiceQuest({
+    bookId,
+    bookTitle: book?.title ?? "Storybook",
+    pages,
+    currentPageIndex: currentIndex,
+    onBeforeStartAudio: narration.stop,
+    onJumpToPage: jumpToPageFromQuest,
+  });
+
   const goToPage = useCallback(
     (nextIndex: number) => {
       if (pages.length === 0) return;
       const clamped = Math.max(0, Math.min(pages.length - 1, nextIndex));
       if (clamped === currentIndex) return;
       narration.stop();
+      voiceQuest.clearHighlight();
       performPageFlip(clamped, { fromAutoTurn: false });
     },
-    [currentIndex, narration, pages.length, performPageFlip]
+    [currentIndex, narration, pages.length, performPageFlip, voiceQuest]
   );
 
   const handleToggleReadAloud = useCallback(() => {
     if (narration.status === "idle" || narration.status === "paused") {
+      voiceQuest.stopAudio();
       setCaptionExpanded(true);
     }
     narration.togglePlayPause();
-  }, [narration]);
+  }, [narration, voiceQuest]);
 
   useEffect(() => {
     if (
@@ -247,6 +271,19 @@ export function StoryPlayerView({
 
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
+      if (e.key === "Escape") {
+        if (document.fullscreenElement) {
+          return;
+        }
+        e.preventDefault();
+        if (voiceQuest.isOpen) {
+          voiceQuest.close();
+          return;
+        }
+        handleExit();
+        return;
+      }
+
       const target = e.target as HTMLElement | null;
       const tag = target?.tagName;
       if (
@@ -268,12 +305,6 @@ export function StoryPlayerView({
         if (tag === "BUTTON" || tag === "A") return;
         e.preventDefault();
         handleToggleReadAloud();
-      } else if (e.key === "Escape") {
-        if (document.fullscreenElement) {
-          return;
-        }
-        e.preventDefault();
-        handleExit();
       }
     }
 
@@ -281,7 +312,7 @@ export function StoryPlayerView({
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [currentIndex, goToPage, handleExit, handleToggleReadAloud]);
+  }, [currentIndex, goToPage, handleExit, handleToggleReadAloud, voiceQuest]);
 
   function handleToggleMute() {
     const nextMuted = !muted;
@@ -502,6 +533,7 @@ export function StoryPlayerView({
                 page={activePage}
                 pageNumber={currentIndex + 1}
                 showHints={showHints}
+                highlightedHotspotId={voiceQuest.highlightedHotspotId}
                 maxHeightClassName={
                   captionExpanded
                     ? "max-h-[54vh] sm:max-h-[60vh]"
@@ -657,14 +689,31 @@ export function StoryPlayerView({
 
               <button
                 type="button"
-                disabled
-                className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-full bg-[#F2EBE0] px-3 py-1 text-[11px] font-semibold text-[#7A6B5B]"
+                onClick={voiceQuest.toggleOpen}
+                aria-expanded={voiceQuest.isOpen}
+                aria-controls="voice-quest-drawer"
+                className={`story-touch-target inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-[11px] font-bold shadow-xs transition ${
+                  voiceQuest.isOpen
+                    ? "bg-indigo-600 text-white hover:bg-indigo-700"
+                    : "bg-[#EFE8FF] text-indigo-800 ring-1 ring-indigo-200 hover:bg-indigo-100"
+                }`}
               >
-                <Mic className="h-3.5 w-3.5" />
+                <Mic className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>Voice Quest</span>
-                <span className="rounded-full bg-white/85 px-1.5 py-0.5 text-[9px] font-bold tracking-wide text-amber-800 uppercase">
-                  Day 5
-                </span>
+                {(voiceQuest.status === "recording" ||
+                  voiceQuest.status === "thinking" ||
+                  voiceQuest.status === "speaking") && (
+                  <span
+                    aria-hidden="true"
+                    className={`h-2 w-2 rounded-full ${
+                      voiceQuest.status === "recording"
+                        ? "animate-pulse bg-rose-400"
+                        : voiceQuest.status === "thinking"
+                          ? "animate-pulse bg-amber-300"
+                          : "animate-pulse bg-emerald-300"
+                    }`}
+                  />
+                )}
               </button>
             </div>
           </div>
@@ -709,6 +758,7 @@ export function StoryPlayerView({
                       }}
                       type="button"
                       onClick={() => {
+                        voiceQuest.stopAudio();
                         setCaptionExpanded(true);
                         narration.playFromSegment(idx);
                       }}
@@ -773,6 +823,27 @@ export function StoryPlayerView({
           )}
         </div>
       </footer>
+
+      {voiceQuest.isOpen && (
+        <VoiceQuestDrawer
+          id="voice-quest-drawer"
+          status={voiceQuest.status}
+          recordingElapsedMs={voiceQuest.recordingElapsedMs}
+          maxDurationMs={voiceQuest.maxDurationMs}
+          messages={voiceQuest.messages}
+          followUpChoices={voiceQuest.followUpChoices}
+          errorMessage={voiceQuest.errorMessage}
+          micSupported={voiceQuest.micSupported}
+          onClose={voiceQuest.close}
+          onStartRecording={() => void voiceQuest.startRecording()}
+          onStopRecording={() => void voiceQuest.stopRecordingAndSubmit()}
+          onCancelRecording={voiceQuest.cancelRecording}
+          onSubmitText={(text) => void voiceQuest.submitTextPrompt(text)}
+          onReplayMessage={(msg) => void voiceQuest.replayMessage(msg)}
+          onStopAudio={voiceQuest.stopAudio}
+          onDismissError={voiceQuest.dismissError}
+        />
+      )}
     </div>
   );
 }

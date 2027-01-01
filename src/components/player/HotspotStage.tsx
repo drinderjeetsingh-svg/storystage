@@ -138,7 +138,9 @@ export function HotspotStage({
                 width: `${(xmax - xmin) / 10}%`,
               }}
               className={`story-touch-target group absolute cursor-pointer rounded-2xl bg-transparent focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-500 ${
-                isHighlighted ? "story-hotspot-highlight border-2 border-amber-400" : ""
+                isHighlighted
+                  ? "story-hotspot-highlight z-10 border-2 border-amber-400"
+                  : ""
               }`}
             >
               <span
@@ -153,13 +155,29 @@ export function HotspotStage({
                         : "border-transparent group-hover:border-amber-200/60 group-hover:bg-amber-100/10"
                 }`}
               >
-                {showHints && !isAnimating && (
+                {showHints && !isAnimating && !isHighlighted && (
                   <span
                     aria-hidden="true"
                     className="h-2.5 w-2.5 rounded-full bg-amber-300/90 shadow-[0_0_8px_rgba(251,191,36,0.95)] ring-2 ring-white/85"
                   />
                 )}
               </span>
+
+              {isHighlighted && !isAnimating && (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className={`story-bubble-pop pointer-events-none absolute left-1/2 z-20 inline-flex max-w-[11rem] -translate-x-1/2 items-center gap-1 rounded-full border border-amber-300 bg-[#FFFDF9]/95 px-2.5 py-0.5 text-[11px] font-extrabold whitespace-nowrap text-amber-900 shadow-md ${
+                    ymin >= 140 ? "-top-7" : "top-2"
+                  }`}
+                >
+                  <Sparkles
+                    className="h-3 w-3 shrink-0 text-amber-500"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">{hotspot.label}</span>
+                </span>
+              )}
             </button>
           );
         })}

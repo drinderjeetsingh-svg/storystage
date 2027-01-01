@@ -52,12 +52,52 @@ function buildGenerationConfig(
   };
 }
 
-async function withBackoff<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T> {
+export function normalizeAudioMimeType(rawType: string): string {
+  const base = rawType.split(";")[0]?.trim().toLowerCase() ?? "";
+  return base || "audio/webm";
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (err instanceof DOMException && err.name === "AbortError") return true;
+  if (err instanceof Error && err.name === "AbortError") return true;
+  return false;
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("Request aborted.", "AbortError"));
+  }
+
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Request aborted.", "AbortError"));
+    };
+
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function withBackoff<T>(
+  fn: () => Promise<T>,
+  maxAttempts = 3,
+  signal?: AbortSignal
+): Promise<T> {
   let lastError: unknown;
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    if (signal?.aborted) {
+      throw new DOMException("Request aborted.", "AbortError");
+    }
     try {
       return await fn();
     } catch (err) {
+      if (isAbortError(err, signal)) throw err;
       lastError = err;
       const msg = err instanceof Error ? err.message : String(err);
       const isRetryable =
@@ -67,7 +107,7 @@ async function withBackoff<T>(fn: () => Promise<T>, maxAttempts = 3): Promise<T>
         msg.includes("UNAVAILABLE");
       if (!isRetryable || attempt === maxAttempts - 1) throw err;
       const delayMs = 900 * Math.pow(2, attempt) + Math.random() * 400;
-      await new Promise((r) => setTimeout(r, delayMs));
+      await sleepWithAbort(delayMs, signal);
     }
   }
   throw lastError;
@@ -176,8 +216,14 @@ export interface QuestContext {
 
 export async function runStageCVoiceQuest(
   context: QuestContext,
-  userTurn: { audioBlob: Blob } | { textPrompt: string }
+  userTurn: { audioBlob: Blob } | { textPrompt: string },
+  options?: { signal?: AbortSignal }
 ): Promise<QuestTurnResult> {
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw new DOMException("Request aborted.", "AbortError");
+  }
+
   const model = getGenerativeModel(ai, {
     model: GEMINI_MODEL,
     systemInstruction:
@@ -194,11 +240,14 @@ export async function runStageCVoiceQuest(
 
   if ("audioBlob" in userTurn) {
     const audioBase64 = await blobToBase64(userTurn.audioBlob);
+    if (signal?.aborted) {
+      throw new DOMException("Request aborted.", "AbortError");
+    }
     parts.push({
       type: "inlineData",
       inlineData: {
         data: audioBase64,
-        mimeType: userTurn.audioBlob.type || "audio/webm",
+        mimeType: normalizeAudioMimeType(userTurn.audioBlob.type),
       },
     });
     parts.push("Listen to the child's question and respond using the JSON schema.");
@@ -206,26 +255,36 @@ export async function runStageCVoiceQuest(
     parts.push(`Child asks: "${userTurn.textPrompt}"`);
   }
 
-  return withBackoff(async () => {
-    const result = await model.generateContent(parts);
-    const parsed = QuestTurnZod.parse(JSON.parse(result.response.text()));
+  return withBackoff(
+    async () => {
+      const result = await model.generateContent(
+        parts,
+        signal ? { signal } : undefined
+      );
+      if (signal?.aborted) {
+        throw new DOMException("Request aborted.", "AbortError");
+      }
+      const parsed = QuestTurnZod.parse(JSON.parse(result.response.text()));
 
-    // Keep hotspot IDs and page jumps strictly within valid bounds
-    const validHotspotIds = new Set(context.activePageHotspots.map((h) => h.id));
-    const safeHotspotId = validHotspotIds.has(parsed.highlightHotspotId)
-      ? parsed.highlightHotspotId
-      : "";
-    const safeJump =
-      parsed.jumpToPageIndex >= 0 &&
-      parsed.jumpToPageIndex < context.storyPagesSummary.length
-        ? parsed.jumpToPageIndex
-        : -1;
+      // Keep hotspot IDs and page jumps strictly within valid bounds
+      const validHotspotIds = new Set(context.activePageHotspots.map((h) => h.id));
+      const safeHotspotId = validHotspotIds.has(parsed.highlightHotspotId)
+        ? parsed.highlightHotspotId
+        : "";
+      const safeJump =
+        parsed.jumpToPageIndex >= 0 &&
+        parsed.jumpToPageIndex < context.storyPagesSummary.length
+          ? parsed.jumpToPageIndex
+          : -1;
 
-    return {
-      ...parsed,
-      highlightHotspotId: safeHotspotId,
-      jumpToPageIndex: safeJump,
-      followUpChoices: parsed.followUpChoices.slice(0, 2),
-    };
-  });
+      return {
+        ...parsed,
+        highlightHotspotId: safeHotspotId,
+        jumpToPageIndex: safeJump,
+        followUpChoices: parsed.followUpChoices.slice(0, 2),
+      };
+    },
+    3,
+    signal
+  );
 }

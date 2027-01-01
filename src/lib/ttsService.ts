@@ -10,6 +10,7 @@ import { ai } from "./firebase";
 import type { PageAnalysisResult } from "./schemas";
 
 export type StorySegment = PageAnalysisResult["segments"][number];
+export type SegmentMood = StorySegment["mood"];
 
 export const TTS_MODEL: string =
   import.meta.env.VITE_GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
@@ -420,4 +421,59 @@ export async function synthesizeSegmentAudio(
   }
 
   return { blob: audioBlob, source: "gemini", voiceName };
+}
+
+export interface SynthesizeQuestReplyParams {
+  text: string;
+  speakerName: string;
+  mood: SegmentMood;
+  signal?: AbortSignal;
+}
+
+/**
+ * Synthesizes an ephemeral Voice Quest reply using the same Gemini TTS model,
+ * deterministic voice picker, mood style hints, WAV normalization, and
+ * abortable backoff — without writing clips into persistent IndexedDB cache.
+ */
+export async function synthesizeQuestReplyAudio(
+  params: SynthesizeQuestReplyParams
+): Promise<{ blob: Blob; voiceName: string }> {
+  const { text, speakerName, mood, signal } = params;
+  const cleanText = text.trim();
+  if (!cleanText) {
+    throw new TtsSynthesisError("EMPTY_AUDIO", "Reply has no text to speak.", false);
+  }
+
+  if (signal?.aborted) {
+    throw new TtsSynthesisError("ABORTED", "Voice Quest reply cancelled.", false);
+  }
+
+  if (typeof navigator !== "undefined" && !navigator.onLine) {
+    throw new TtsSynthesisError("OFFLINE", "Device is offline.", false);
+  }
+
+  const normalizedSpeaker = speakerName.trim().toLowerCase();
+  const speakerRole: StorySegment["speakerRole"] =
+    !normalizedSpeaker ||
+    normalizedSpeaker === "narrator" ||
+    normalizedSpeaker === "story guide"
+      ? "narrator"
+      : "character";
+
+  const voiceName = resolveVoiceName({
+    speakerRole,
+    speakerName: speakerName.trim() || "Story Guide",
+  });
+
+  const model = getTtsModel(voiceName);
+  const textPart: TextPart = {
+    type: "text",
+    text: cleanText,
+    speechMetadata: {
+      style: MOOD_STYLE_MAP[mood],
+    },
+  };
+
+  const audioBlob = await generateWithBackoff(model, textPart, signal);
+  return { blob: audioBlob, voiceName };
 }
