@@ -498,6 +498,10 @@ export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewPr
                     <span className="rounded-full bg-rose-100 px-1.5 py-0.5 font-semibold text-rose-800">
                       Error
                     </span>
+                  ) : page.status === "pending" ? (
+                    <span className="whitespace-nowrap rounded-full bg-stone-100 px-1.5 py-0.5 font-semibold text-stone-700">
+                      Not read
+                    </span>
                   ) : (
                     <span className="rounded-full bg-emerald-100 px-1.5 py-0.5 font-semibold text-emerald-800">
                       Ready
@@ -512,15 +516,19 @@ export function BookReviewView({ bookId, onBack, onPlayStory }: BookReviewViewPr
                   )}
                 </div>
 
-                {page.status === "error" && (
+                {(page.status === "error" || page.status === "pending") && !isBusy && (
                   <button
                     type="button"
                     onClick={() => void handleRetryPage(page.id)}
                     disabled={Boolean(retryingPageId)}
-                    className="mt-2 inline-flex items-center justify-center gap-1 rounded-full bg-rose-600 px-2 py-1 text-[11px] font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                    className={`mt-2 inline-flex items-center justify-center gap-1 rounded-full px-2 py-1 text-[11px] font-semibold text-white disabled:opacity-50 ${
+                      page.status === "error"
+                        ? "bg-rose-600 hover:bg-rose-700"
+                        : "bg-amber-600 hover:bg-amber-700"
+                    }`}
                   >
                     <RefreshCw className="h-3 w-3" />
-                    Retry
+                    {page.status === "error" ? "Retry" : "Read page"}
                   </button>
                 )}
 

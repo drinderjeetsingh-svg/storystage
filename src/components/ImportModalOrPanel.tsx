@@ -1,5 +1,5 @@
 // src/components/ImportModalOrPanel.tsx
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookOpen,
@@ -45,15 +45,34 @@ export function ImportModalOrPanel({
   const [isRunning, setIsRunning] = useState(false);
   const [progress, setProgress] = useState<ImportProgress | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isCancelling, setIsCancelling] = useState(false);
+  // A finished import whose warnings are still waiting to be read.
+  const [savedBookId, setSavedBookId] = useState<string | null>(null);
+  const isLocked = isRunning || savedBookId !== null;
+
+  // A file dropped outside the dropzone, or while busy, would otherwise make the
+  // browser open it and abandon the import.
+  useEffect(() => {
+    function blockFileDrop(e: DragEvent) {
+      if (e.dataTransfer?.types.includes("Files")) e.preventDefault();
+    }
+    window.addEventListener("dragover", blockFileDrop);
+    window.addEventListener("drop", blockFileDrop);
+    return () => {
+      window.removeEventListener("dragover", blockFileDrop);
+      window.removeEventListener("drop", blockFileDrop);
+    };
+  }, []);
 
   async function startImport(fileList: FileList | File[] | null) {
-    if (!fileList || fileList.length === 0 || isRunning) return;
+    if (!fileList || fileList.length === 0 || isLocked) return;
 
     const files = Array.isArray(fileList) ? fileList : Array.from(fileList);
     const controller = new AbortController();
     abortRef.current = controller;
 
     setIsRunning(true);
+    setIsCancelling(false);
     setErrorMessage(null);
     setProgress({
       phase: "preparing",
@@ -63,14 +82,20 @@ export function ImportModalOrPanel({
       warnings: [],
     });
 
+    let warningCount = 0;
     try {
       const result = await importAndProcessBook(files, {
         signal: controller.signal,
-        onProgress: (p) => setProgress(p),
+        onProgress: (p) => {
+          warningCount = p.warnings.length;
+          setProgress(p);
+        },
       });
 
       if (result.bookId) {
-        onImportComplete(result.bookId);
+        // Leaving now would unmount the importer before warnings can be read.
+        if (warningCount > 0) setSavedBookId(result.bookId);
+        else onImportComplete(result.bookId);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Could not import this book.";
@@ -98,13 +123,14 @@ export function ImportModalOrPanel({
   }
 
   function handleCancel() {
+    setIsCancelling(true);
     abortRef.current?.abort();
   }
 
   function handleDrop(e: React.DragEvent<HTMLDivElement>) {
     e.preventDefault();
     setIsDragging(false);
-    if (isRunning) return;
+    if (isLocked) return;
     void startImport(e.dataTransfer.files);
   }
 
@@ -136,7 +162,7 @@ export function ImportModalOrPanel({
           </p>
         </div>
 
-        {onClose && (
+        {onClose && !savedBookId && (
           <button
             type="button"
             onClick={onClose}
@@ -163,7 +189,7 @@ export function ImportModalOrPanel({
       <div
         onDragOver={(e) => {
           e.preventDefault();
-          if (!isRunning) setIsDragging(true);
+          if (!isLocked) setIsDragging(true);
         }}
         onDragLeave={() => setIsDragging(false)}
         onDrop={handleDrop}
@@ -171,14 +197,14 @@ export function ImportModalOrPanel({
           isDragging
             ? "border-amber-500 bg-amber-50/80"
             : "border-[#D8CAB3] bg-[#FAF6EF]/80 hover:border-amber-400"
-        } ${isRunning ? "pointer-events-none opacity-80" : ""}`}
+        } ${isLocked ? "pointer-events-none opacity-80" : ""}`}
       >
         <input
           ref={photoInputRef}
           type="file"
           accept="image/*"
           multiple
-          disabled={isRunning}
+          disabled={isLocked}
           onChange={handleFileInputChange}
           className="sr-only"
         />
@@ -186,7 +212,7 @@ export function ImportModalOrPanel({
           ref={pdfInputRef}
           type="file"
           accept="application/pdf,.pdf"
-          disabled={isRunning}
+          disabled={isLocked}
           onChange={handleFileInputChange}
           className="sr-only"
         />
@@ -211,7 +237,7 @@ export function ImportModalOrPanel({
         <div className="mt-5 flex flex-wrap items-center justify-center gap-3">
           <button
             type="button"
-            disabled={isRunning}
+            disabled={isLocked}
             onClick={(e) => {
               e.stopPropagation();
               photoInputRef.current?.click();
@@ -223,7 +249,7 @@ export function ImportModalOrPanel({
           </button>
           <button
             type="button"
-            disabled={isRunning}
+            disabled={isLocked}
             onClick={(e) => {
               e.stopPropagation();
               pdfInputRef.current?.click();
@@ -276,9 +302,10 @@ export function ImportModalOrPanel({
                 <button
                   type="button"
                   onClick={handleCancel}
-                  className="rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-100"
+                  disabled={isCancelling}
+                  className="disabled:opacity-60 rounded-full border border-rose-200 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-700 transition hover:bg-rose-100"
                 >
-                  Cancel
+                  {isCancelling ? "Cancelling..." : "Cancel"}
                 </button>
               )}
             </div>
@@ -314,6 +341,18 @@ export function ImportModalOrPanel({
                 </li>
               ))}
             </ul>
+          )}
+
+          {savedBookId && (
+            <button
+              type="button"
+              // Bring the button into view on short screens.
+              ref={(el) => el?.scrollIntoView({ block: "nearest" })}
+              onClick={() => onImportComplete(savedBookId)}
+              className="mt-3 w-full rounded-full bg-amber-600 px-5 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-amber-700"
+            >
+              Continue to book
+            </button>
           )}
         </div>
       )}

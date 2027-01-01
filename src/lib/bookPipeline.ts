@@ -74,11 +74,13 @@ async function analyzePageWithSingleRotationPass(
   analysis: PageAnalysisResult;
   rotatedImage?: PreparedImage;
 }> {
-  const initialAnalysis = await runStageAAnalyzePage(imageBlob);
+  const initialAnalysis = await runStageAAnalyzePage(imageBlob, { signal });
 
-  if (initialAnalysis.rotationFixDegrees === 0 || signal?.aborted) {
+  if (initialAnalysis.rotationFixDegrees === 0) {
     return { analysis: initialAnalysis };
   }
+  // Don't save boxes for a sideways image; the page stays unread instead.
+  signal?.throwIfAborted();
 
   onRotating?.();
   const rotatedImage = await rotateImageBlob(
@@ -87,7 +89,7 @@ async function analyzePageWithSingleRotationPass(
   );
 
   // Re-run Stage A exactly once so bounding boxes match the upright image.
-  const uprightRaw = await runStageAAnalyzePage(rotatedImage.blob);
+  const uprightRaw = await runStageAAnalyzePage(rotatedImage.blob, { signal });
   const uprightAnalysis: PageAnalysisResult = {
     ...uprightRaw,
     rotationFixDegrees: 0,
@@ -204,28 +206,34 @@ export async function importAndProcessBook(
     });
 
     const { renderPdfToPreparedPages } = await import("./pdfImport");
-    const pdfResult = await renderPdfToPreparedPages(
-      selectedPdf,
-      MAX_PAGES_PER_BOOK,
-      1280,
-      0.82,
-      (current, total) => {
-        emit({
-          phase: "preparing",
-          current,
-          total,
-          message: `Rendering PDF page ${current} of ${total}...`,
-        });
-      }
-    );
-
-    if (pdfResult.truncated) {
-      warnings.push(
-        `This PDF has ${pdfResult.totalPdfPages} pages. Imported the first ${MAX_PAGES_PER_BOOK} pages (MVP limit).`
+    try {
+      const pdfResult = await renderPdfToPreparedPages(
+        selectedPdf,
+        MAX_PAGES_PER_BOOK,
+        1280,
+        0.82,
+        (current, total) => {
+          emit({
+            phase: "preparing",
+            current,
+            total,
+            message: `Rendering PDF page ${current} of ${total}...`,
+          });
+        },
+        signal
       );
-    }
 
-    preparedItems.push(...pdfResult.pages);
+      if (pdfResult.truncated) {
+        warnings.push(
+          `This PDF has ${pdfResult.totalPdfPages} pages. Imported the first ${MAX_PAGES_PER_BOOK} pages (MVP limit).`
+        );
+      }
+
+      preparedItems.push(...pdfResult.pages);
+    } catch (err) {
+      // A cancelled render falls through to the "cancelled" exit below.
+      if (!signal?.aborted) throw err;
+    }
   } else {
     for (let i = 0; i < selectedImages.length; i++) {
       if (signal?.aborted) {
@@ -248,13 +256,22 @@ export async function importAndProcessBook(
           : `Preparing image ${i + 1} of ${selectedImages.length}...`,
       });
 
-      const image = await compressImageForGemini(file, 1280, 0.82);
-      preparedItems.push({ filename: file.name, image });
+      try {
+        const image = await compressImageForGemini(file, 1280, 0.82);
+        preparedItems.push({ filename: file.name, image });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Unreadable image";
+        warnings.push(`Skipped "${file.name}": ${msg}`);
+      }
     }
   }
 
-  if (preparedItems.length === 0) {
-    throw new Error("No pages could be prepared from the selected file(s).");
+  if (preparedItems.length === 0 && !signal?.aborted) {
+    throw new Error(
+      ["No pages could be prepared from the selected file(s).", warnings.at(-1)]
+        .filter(Boolean)
+        .join(" ")
+    );
   }
 
   if (signal?.aborted) {
@@ -348,6 +365,11 @@ export async function importAndProcessBook(
       readyMap.set(page.id, analysis);
       readyCount++;
     } catch (err) {
+      if (signal?.aborted) {
+        await updatePageStatus(page.id, "pending");
+        aborted = true;
+        break;
+      }
       const msg = err instanceof Error ? err.message : "Page analysis failed";
       await updatePageStatus(page.id, "error", msg);
       warnings.push(`Page ${i + 1} (${page.originalFilename}): ${msg}`);
@@ -390,7 +412,7 @@ export async function importAndProcessBook(
         };
       });
 
-      const rawOrder = await runStageBOrderPages(orderInput);
+      const rawOrder = await runStageBOrderPages(orderInput, { signal });
       const finalOrder = buildFinalOrder(
         rawOrder,
         pages,
@@ -398,8 +420,10 @@ export async function importAndProcessBook(
       );
       await applyBookOrder(bookId, finalOrder);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Auto-ordering failed";
-      warnings.push(`Could not auto-sort pages (${msg}). Upload order kept.`);
+      if (!signal?.aborted) {
+        const msg = err instanceof Error ? err.message : "Auto-ordering failed";
+        warnings.push(`Could not auto-sort pages (${msg}). Upload order kept.`);
+      }
     }
   }
 

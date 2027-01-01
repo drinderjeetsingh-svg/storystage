@@ -244,3 +244,20 @@ export async function getBookCoverPage(bookId: string): Promise<PageRecord | nul
   const allPages = await db.getAllFromIndex("pages", "by-book", bookId);
   return allPages[0] ?? null;
 }
+
+/**
+ * Pages left "analyzing" by a closed or reloaded tab are not being read by
+ * anyone. Call once at startup, before an import can begin.
+ */
+export async function resetInterruptedPages(): Promise<void> {
+  const db = await getDb();
+  const tx = db.transaction("pages", "readwrite");
+  let cursor = await tx.store.openCursor();
+  while (cursor) {
+    if (cursor.value.status === "analyzing") {
+      await cursor.update({ ...cursor.value, status: "pending" });
+    }
+    cursor = await cursor.continue();
+  }
+  await tx.done;
+}

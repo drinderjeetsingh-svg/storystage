@@ -127,8 +127,11 @@ async function withBackoff<T>(
 // ---------- Stage A: Per-Page Vision Director ----------
 
 export async function runStageAAnalyzePage(
-  jpegBlob: Blob
+  jpegBlob: Blob,
+  options?: { signal?: AbortSignal }
 ): Promise<PageAnalysisResult> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   await assertAppCheckReady();
   const base64 = await blobToBase64(jpegBlob);
 
@@ -151,16 +154,16 @@ export async function runStageAAnalyzePage(
   };
 
   return withBackoff(async () => {
-    const result = await model.generateContent([
-      imagePart,
-      "Analyze this single book page according to the JSON schema.",
-    ]);
+    const result = await model.generateContent(
+      [imagePart, "Analyze this single book page according to the JSON schema."],
+      signal ? { signal } : undefined
+    );
     const parsed = PageAnalysisZod.parse(JSON.parse(result.response.text()));
     return {
       ...parsed,
       hotspots: sanitizeHotspots(parsed.hotspots),
     };
-  });
+  }, 3, signal);
 }
 
 // ---------- Stage B: Lightweight Multi-Page Alignment (Text-Only) ----------
@@ -175,8 +178,11 @@ export interface PageOrderInput {
 }
 
 export async function runStageBOrderPages(
-  pages: PageOrderInput[]
+  pages: PageOrderInput[],
+  options?: { signal?: AbortSignal }
 ): Promise<BookOrderResult> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   if (pages.length > MAX_PAGES_PER_BOOK) {
     throw new Error(`MVP supports up to ${MAX_PAGES_PER_BOOK} pages per book.`);
   }
@@ -193,13 +199,16 @@ export async function runStageBOrderPages(
   });
 
   return withBackoff(async () => {
-    const result = await model.generateContent([
-      `Sort these ${pages.length} book pages from cover to endpage:\n${JSON.stringify(
-        pages,
-        null,
-        2
-      )}`,
-    ]);
+    const result = await model.generateContent(
+      [
+        `Sort these ${pages.length} book pages from cover to endpage:\n${JSON.stringify(
+          pages,
+          null,
+          2
+        )}`,
+      ],
+      signal ? { signal } : undefined
+    );
     const parsed = BookOrderZod.parse(JSON.parse(result.response.text()));
 
     // Guarantee every input tempPageId appears once even if the model omits one
@@ -211,7 +220,7 @@ export async function runStageBOrderPages(
     }
 
     return { ...parsed, orderedPageIds: deduped };
-  });
+  }, 3, signal);
 }
 
 // ---------- Stage C: Voice Quest (Audio or Text Turn) ----------

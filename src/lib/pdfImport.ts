@@ -17,13 +17,19 @@ export async function renderPdfToPreparedPages(
   maxPages = 12,
   maxEdge = 1280,
   quality = 0.82,
-  onPageRendered?: (current: number, total: number) => void
+  onPageRendered?: (current: number, total: number) => void,
+  signal?: AbortSignal
 ): Promise<PdfRenderResult> {
   const data = new Uint8Array(await pdfFile.arrayBuffer());
   // Without the decoders, JPEG 2000 and JBIG2 scans render as blank pages.
   const loadingTask = getDocument({ data, wasmUrl: "/pdfjs/wasm/" });
 
+  // Destroying the task also interrupts a slow open or page render.
+  const onAbort = () => void loadingTask.destroy();
+  signal?.addEventListener("abort", onAbort, { once: true });
+
   try {
+    signal?.throwIfAborted();
     const pdf = await loadingTask.promise;
     const totalPdfPages = pdf.numPages;
     const renderCount = Math.min(totalPdfPages, maxPages);
@@ -32,6 +38,7 @@ export async function renderPdfToPreparedPages(
     const pages: Array<{ filename: string; image: PreparedImage }> = [];
 
     for (let pageNumber = 1; pageNumber <= renderCount; pageNumber++) {
+      signal?.throwIfAborted();
       const page = await pdf.getPage(pageNumber);
       const canvas = document.createElement("canvas");
       try {
@@ -85,6 +92,7 @@ export async function renderPdfToPreparedPages(
 
     return { pages, totalPdfPages, truncated };
   } finally {
+    signal?.removeEventListener("abort", onAbort);
     await loadingTask.destroy();
   }
 }
