@@ -6,6 +6,7 @@ import {
   type TextPart,
 } from "firebase/ai";
 import { getCachedAudio, putCachedAudio } from "./db";
+import { getDemoRecording } from "./demoNarration";
 import { ai, AppCheckTokenError, assertAppCheckReady } from "./firebase";
 import {
   isKokoroLoaded,
@@ -24,6 +25,10 @@ export type VoiceEngine = "gemini" | "kokoro";
 
 export const TTS_MODEL: string =
   import.meta.env.VITE_GEMINI_TTS_MODEL || "gemini-3.8-flash-tts";
+// Has the same voices and its own daily allowance.
+const BACKUP_TTS_MODEL: string =
+  import.meta.env.VITE_GEMINI_BACKUP_TTS_MODEL || "gemini-3.8-flash-lite-tts";
+const TTS_MODELS = [...new Set([TTS_MODEL, BACKUP_TTS_MODEL])];
 
 const VOICE_ENGINE_STORAGE_KEY = "storystage-voice-engine";
 const NARRATOR_VOICE = "Aoede";
@@ -176,8 +181,11 @@ interface TakeSpeaker {
 }
 
 /** One speaker uses a plain voice; two share a single multi-speaker take. */
-function getTtsModel(speakers: TakeSpeaker[]): GenerativeModel {
-  const cacheKey = JSON.stringify(speakers);
+function getTtsModel(
+  modelName: string,
+  speakers: TakeSpeaker[]
+): GenerativeModel {
+  const cacheKey = JSON.stringify([modelName, speakers]);
   const existing = modelCache.get(cacheKey);
   if (existing) return existing;
 
@@ -185,7 +193,7 @@ function getTtsModel(speakers: TakeSpeaker[]): GenerativeModel {
     prebuiltVoiceConfig: { voiceName },
   });
   const model = getGenerativeModel(ai, {
-    model: TTS_MODEL,
+    model: modelName,
     generationConfig: {
       responseModalities: [ResponseModality.AUDIO],
       speechConfig:
@@ -366,8 +374,8 @@ function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 async function generateWithBackoff(
   model: GenerativeModel,
   parts: TextPart[],
-  signal?: AbortSignal,
-  maxRetries = 2
+  signal: AbortSignal | undefined,
+  maxRetries: number
 ): Promise<Blob> {
   let lastError: TtsSynthesisError | null = null;
 
@@ -406,9 +414,6 @@ async function generateWithBackoff(
     } catch (err) {
       const classified = classifyError(err, signal);
       lastError = classified;
-      if (classified.code === "DAILY_LIMIT") {
-        geminiDailyLimitUntil = Date.now() + GEMINI_DAILY_LIMIT_RECHECK_MS;
-      }
       if (!classified.retryable || attempt === maxRetries) {
         throw classified;
       }
@@ -419,6 +424,49 @@ async function generateWithBackoff(
   }
 
   throw lastError ?? new TtsSynthesisError("UNKNOWN", "TTS synthesis failed.", false);
+}
+
+const TRY_BACKUP_MODEL_CODES: ReadonlySet<TtsErrorCode> = new Set([
+  "DAILY_LIMIT",
+  "RATE_LIMITED",
+  "UNAVAILABLE",
+  "EMPTY_AUDIO",
+]);
+
+/** Performs with the best Gemini voice model that still has requests left. */
+async function performWithGemini(
+  speakers: TakeSpeaker[],
+  parts: TextPart[],
+  signal?: AbortSignal
+): Promise<{ blob: Blob; modelName: string }> {
+  const available = TTS_MODELS.filter((name) => !isDailyLimitReached(name));
+  let firstError: TtsSynthesisError | null = null;
+
+  for (const [index, modelName] of available.entries()) {
+    const isLast = index === available.length - 1;
+    try {
+      const blob = await generateWithBackoff(
+        getTtsModel(modelName, speakers),
+        parts,
+        signal,
+        isLast ? 2 : 1
+      );
+      dailyLimitUntil.delete(modelName);
+      return { blob, modelName };
+    } catch (err) {
+      const error = classifyError(err, signal);
+      if (error.code === "DAILY_LIMIT") {
+        dailyLimitUntil.set(modelName, Date.now() + GEMINI_DAILY_LIMIT_RECHECK_MS);
+      }
+      if (!TRY_BACKUP_MODEL_CODES.has(error.code)) throw error;
+      firstError ??= error;
+    }
+  }
+
+  throw (
+    firstError ??
+    new TtsSynthesisError("DAILY_LIMIT", "Daily Gemini voice limit reached.", false)
+  );
 }
 
 async function synthesizeWithKokoroAndCache(params: {
@@ -573,13 +621,35 @@ async function synthesizeTake(
     },
   }));
 
-  const contentHash = fnv1aHashHex(
-    JSON.stringify([TTS_CACHE_VERSION, TTS_MODEL, speakers, parts])
-  );
-  const cacheKey = `${bookId}:${pageId}:take-${segmentIndexes[0]}:gemini:${contentHash}`;
-  const cachedBlob = await getCachedAudio(cacheKey).catch(() => null);
-  if (cachedBlob && cachedBlob.size > 0) {
-    return { clip: { blob: cachedBlob, segmentIndexes }, cached: true };
+  const cacheKeyFor = (modelName: string) => {
+    const contentHash = fnv1aHashHex(
+      JSON.stringify([TTS_CACHE_VERSION, modelName, speakers, parts])
+    );
+    return `${bookId}:${pageId}:take-${segmentIndexes[0]}:gemini:${contentHash}`;
+  };
+  // Saved in the background: a slow or full disk must not delay the story.
+  const save = (cacheKey: string, blob: Blob) => {
+    void putCachedAudio({
+      cacheKey,
+      bookId,
+      pageId,
+      audioBlob: blob,
+      mimeType: blob.type || "audio/wav",
+      createdAt: Date.now(),
+    }).catch(() => {});
+  };
+
+  for (const modelName of TTS_MODELS) {
+    const cacheKey = cacheKeyFor(modelName);
+    const cachedBlob = await getCachedAudio(cacheKey).catch(() => null);
+    if (cachedBlob && cachedBlob.size > 0) {
+      return { clip: { blob: cachedBlob, segmentIndexes }, cached: true };
+    }
+    const recording = await getDemoRecording(cacheKey, signal).catch(() => null);
+    if (recording) {
+      save(cacheKey, recording);
+      return { clip: { blob: recording, segmentIndexes }, cached: true };
+    }
   }
 
   if (cacheOnly) {
@@ -590,17 +660,8 @@ async function synthesizeTake(
   }
 
   await assertAppCheckReady(signal);
-  const blob = await generateWithBackoff(getTtsModel(speakers), parts, signal);
-
-  // Saved in the background: a slow or full disk must not delay the story.
-  void putCachedAudio({
-    cacheKey,
-    bookId,
-    pageId,
-    audioBlob: blob,
-    mimeType: blob.type || "audio/wav",
-    createdAt: Date.now(),
-  }).catch(() => {});
+  const { blob, modelName } = await performWithGemini(speakers, parts, signal);
+  save(cacheKeyFor(modelName), blob);
 
   return { clip: { blob, segmentIndexes }, cached: false };
 }
@@ -667,10 +728,15 @@ let geminiFailures = 0;
 let geminiCooldownUntil = 0;
 // The limit lifts at an hour we can't rely on, so look again now and then.
 const GEMINI_DAILY_LIMIT_RECHECK_MS = 30 * 60_000;
-let geminiDailyLimitUntil = 0;
+const dailyLimitUntil = new Map<string, number>();
 
+function isDailyLimitReached(modelName: string): boolean {
+  return Date.now() < (dailyLimitUntil.get(modelName) ?? 0);
+}
+
+/** True once every Gemini voice model has used up its requests for the day. */
 export function isGeminiDailyLimitReached(): boolean {
-  return Date.now() < geminiDailyLimitUntil;
+  return TTS_MODELS.every(isDailyLimitReached);
 }
 
 /** Shared by Read Aloud and Voice Quest, so neither hammers a failing service. */
@@ -688,7 +754,6 @@ export function recordGeminiTtsFailure(): void {
 export function recordGeminiTtsSuccess(): void {
   geminiFailures = 0;
   geminiCooldownUntil = 0;
-  geminiDailyLimitUntil = 0;
 }
 
 export interface SynthesizeQuestReplyParams {
@@ -767,7 +832,6 @@ export async function synthesizeQuestReplyAudio(
       throw new TtsSynthesisError("ABORTED", "Voice Quest reply cancelled.", false);
     }
 
-    const model = getTtsModel([{ label: "Speaker", voiceName }]);
     const textPart: TextPart = {
       type: "text",
       text: cleanText,
@@ -776,7 +840,11 @@ export async function synthesizeQuestReplyAudio(
       },
     };
 
-    const audioBlob = await generateWithBackoff(model, [textPart], signal);
+    const { blob: audioBlob } = await performWithGemini(
+      [{ label: "Speaker", voiceName }],
+      [textPart],
+      signal
+    );
     recordGeminiTtsSuccess();
     return { blob: audioBlob, voiceName, source: "gemini" };
   } catch (err) {
